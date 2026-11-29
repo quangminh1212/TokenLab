@@ -44,8 +44,9 @@ const CATEGORIES = [
 ];
 
 const AVATAR_COLORS = [
-  '#188078', '#4d6e6b', '#2b6b63', '#1b6e8a', '#3a5f66', '#276b5f',
-  '#5b7f86', '#126660',
+  '#00A19A', '#0d9488', '#2dd4bf', '#37C88F', '#0f766e',
+  '#14b8a6', '#5eead4', '#2CA072', '#115e59', '#06b6d4',
+  '#10B981', '#0ea5e9', '#64748b', '#334155', '#475569',
 ];
 
 // Cache-bust when icons are replaced (browser was sticky on short max-age)

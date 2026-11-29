@@ -325,8 +325,8 @@ const PROVIDER_ICON_FILE = {
 };
 
 const PROV_COLORS = [
-  '#188078', '#4d6e6b', '#2b6b63', '#1b6e8a', '#3a5f66', '#276b5f',
-  '#5b7f86', '#126660',
+  '#00A19A', '#0d9488', '#2563eb', '#7c3aed', '#db2777',
+  '#ea580c', '#ca8a04', '#16a34a', '#0891b2', '#4f46e5',
 ];
 
 function providerKey(provider) {

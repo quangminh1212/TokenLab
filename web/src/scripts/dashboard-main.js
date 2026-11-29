@@ -637,25 +637,25 @@
         maximumFractionDigits: 1,
       });
       // Peak metric — no subtitle under RPM
-      const rpmCard = overviewCard('RPM', rpmVal, '');
+      const rpmCard = overviewCard('RPM', rpmVal, 'tone-primary');
       // Show measured active minutes for Today and wider weekly/monthly periods.
       // For 7d/30d, the hint normalizes usage to a daily share of 24 hours.
       const active = ['today', '7d', '30d'].includes(state.period) ? activeTimeLabel() : null;
       const activeCard = active
-        ? overviewCard('Active time', active.value, '', active.hint, active.title)
+        ? overviewCard('Active time', active.value, 'tone-primary', active.hint, active.title)
         : '';
       // Cache fields are provider-reported details and can overlap prompt input.
       // Keep them visible without changing the existing input/total calculations.
       const cacheTitle = cacheMetricTitle(t);
       const cacheHint = cacheWasReported(t) ? 'Reported by provider' : 'Not reported';
       const cards = [
-        overviewCard('Input tokens', fmtFull(t.inputTokens || 0), ''),
-        overviewCard('Cache read', fmtCacheTokens(t, 'cacheReadTokens'), '', cacheHint, cacheTitle),
-        overviewCard('Cache write', fmtCacheTokens(t, 'cacheWriteTokens'), '', cacheHint, cacheTitle),
-        overviewCard('Output tokens', fmtFull(t.outputTokens || 0), ''),
+        overviewCard('Input tokens', fmtFull(t.inputTokens || 0), 'tone-primary'),
+        overviewCard('Cache read', fmtCacheTokens(t, 'cacheReadTokens'), 'tone-primary', cacheHint, cacheTitle),
+        overviewCard('Cache write', fmtCacheTokens(t, 'cacheWriteTokens'), 'tone-primary', cacheHint, cacheTitle),
+        overviewCard('Output tokens', fmtFull(t.outputTokens || 0), 'tone-success'),
         overviewCard('Total requests', fmtFull(t.eventCount || 0)),
         rpmCard,
-        overviewCard('Est. cost', '~' + money(t.estimatedCost || 0), '', 'Estimate, not a bill', undefined, 'ov-card--cost'),
+        overviewCard('Est. cost', '~' + money(t.estimatedCost || 0), 'tone-warn', 'Estimate, not a bill', undefined, 'ov-card--cost'),
         activeCard,
       ].filter(Boolean);
       $('overview').innerHTML = cards.join('');
@@ -823,22 +823,21 @@
         <svg class="usage-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${mode === 'rpm' ? 'Requests per minute chart' : 'Usage chart'}">
           <defs>
             <linearGradient id="gradTok" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style="stop-color:var(--chart-tokens);stop-opacity:0.14" />
-              <stop offset="100%" style="stop-color:var(--chart-tokens);stop-opacity:0.14" />
+              <stop offset="5%" stop-color="rgba(99,102,241,0.28)" />
+              <stop offset="95%" stop-color="rgba(99,102,241,0)" />
             </linearGradient>
             <linearGradient id="gradCost" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style="stop-color:var(--chart-cost);stop-opacity:0.14" />
-              <stop offset="100%" style="stop-color:var(--chart-cost);stop-opacity:0.14" />
+              <stop offset="5%" stop-color="rgba(245,158,11,0.28)" />
+              <stop offset="95%" stop-color="rgba(245,158,11,0)" />
             </linearGradient>
             <linearGradient id="gradRpm" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style="stop-color:var(--chart-rpm);stop-opacity:0.14" />
-              <stop offset="100%" style="stop-color:var(--chart-rpm);stop-opacity:0.14" />
+              <stop offset="5%" stop-color="rgba(20,184,166,0.28)" />
+              <stop offset="95%" stop-color="rgba(20,184,166,0)" />
             </linearGradient>
           </defs>
           ${yTicks}
           <path d="${area}" fill="url(#${fillId})" />
           <path d="${line}" fill="none" stroke="${stroke}" stroke-width="2" vector-effect="non-scaling-stroke" />
-          <circle cx="${pts[pts.length - 1][0].toFixed(1)}" cy="${pts[pts.length - 1][1].toFixed(1)}" r="3.5" fill="${stroke}" />
           ${xLabels}
         </svg>`;
     }
