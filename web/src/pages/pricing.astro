@@ -23,10 +23,10 @@ import pricingMain from '../scripts/pricing-main.js?raw';
 
     <div class="or-filters">
       <div class="or-filter-group" role="group" aria-label="Quick filters">
-        <button type="button" class="or-chip active" data-filter="all">All</button>
-        <button type="button" class="or-chip" data-filter="free">Free</button>
-        <button type="button" class="or-chip" data-filter="seen">Seen</button>
-        <button type="button" class="or-chip" data-filter="custom">Custom</button>
+        <button type="button" class="or-chip active" aria-pressed="true" data-filter="all">All</button>
+        <button type="button" class="or-chip" aria-pressed="false" data-filter="free">Free</button>
+        <button type="button" class="or-chip" aria-pressed="false" data-filter="seen">Seen</button>
+        <button type="button" class="or-chip" aria-pressed="false" data-filter="custom">Custom</button>
       </div>
       <div class="or-prov-dd" id="providerFilterWrap">
         <input type="hidden" id="providerFilter" value="" />

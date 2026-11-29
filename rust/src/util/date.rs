@@ -682,19 +682,28 @@ pub fn start_of_day_in_time_zone(time_zone: Option<&str>, now: f64) -> f64 {
 
 /// Parse a period start. Returns epoch ms, or None.
 pub fn parse_since(since: Option<&str>, time_zone: Option<&str>) -> Option<f64> {
+    parse_since_at(since, time_zone, now_ms())
+}
+
+/// [`parse_since`] with an explicit "now" (testable, DST-aware).
+pub fn parse_since_at(since: Option<&str>, time_zone: Option<&str>, now: f64) -> Option<f64> {
     let since = since.filter(|s| !s.is_empty())?;
     let key = js_trim(since).to_lowercase();
     if key == "today" {
-        return Some(start_of_day_in_time_zone(time_zone, now_ms()));
+        return Some(start_of_day_in_time_zone(time_zone, now));
     }
     if key == "yesterday" {
-        return Some(start_of_day_in_time_zone(time_zone, now_ms()) - 86_400_000.0);
+        // Start of the previous calendar day: a DST day is 23h/25h long, so step
+        // back one hour from today's midnight and take that day's start.
+        let today = start_of_day_in_time_zone(time_zone, now);
+        return Some(start_of_day_in_time_zone(time_zone, today - 3_600_000.0));
     }
     // /^(\d+)([smhd])$/i  (no trim: matches the raw string)
     let b = since.as_bytes();
     if b.len() >= 2 {
         let unit = b[b.len() - 1].to_ascii_lowercase();
-        let digits = &since[..since.len() - 1];
+        // `get` (not slicing): a multi-byte trailing char must not panic.
+        let digits = since.get(..since.len() - 1).unwrap_or("");
         if matches!(unit, b's' | b'm' | b'h' | b'd')
             && !digits.is_empty()
             && digits.bytes().all(|c| c.is_ascii_digit())
@@ -706,7 +715,7 @@ pub fn parse_since(since: Option<&str>, time_zone: Option<&str>) -> Option<f64> 
                 b'h' => n * 3_600_000.0,
                 _ => n * 86_400_000.0,
             };
-            return Some(now_ms() - ms);
+            return Some(now - ms);
         }
     }
     let d = js_date_parse(since);
@@ -761,6 +770,25 @@ mod tests {
         assert_eq!(s, js_date_parse("2026-10-11T17:00:00Z"));
         let u = start_of_day_in_time_zone(Some("UTC"), now);
         assert_eq!(u, js_date_parse("2026-10-11T00:00:00Z"));
+    }
+
+    #[test]
+    fn parse_since_non_ascii_does_not_panic() {
+        assert!(parse_since(Some("7日"), None).is_none());
+        assert!(parse_since(Some("é"), None).is_none());
+        assert!(parse_since(Some("12h"), None).is_some());
+    }
+
+    #[test]
+    fn yesterday_on_dst_days() {
+        // US spring-forward 2026-03-08 (23h day): now = 2026-03-08 18:00Z.
+        let now = js_date_parse("2026-03-08T18:00:00Z");
+        let y = parse_since_at(Some("yesterday"), Some("America/New_York"), now).unwrap();
+        assert_eq!(y, js_date_parse("2026-03-07T05:00:00Z"));
+        // Day after fall-back 2026-11-01 (25h day): now = 2026-11-02 12:00Z.
+        let now = js_date_parse("2026-11-02T12:00:00Z");
+        let y = parse_since_at(Some("yesterday"), Some("America/New_York"), now).unwrap();
+        assert_eq!(y, js_date_parse("2026-11-01T04:00:00Z"));
     }
 
     #[test]

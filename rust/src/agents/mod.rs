@@ -21,6 +21,30 @@ use std::time::Duration;
 
 pub mod shared;
 
+/// JoinHandle wrapper that aborts the task when dropped (cancel-on-drop instead of detach).
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    async fn join(&mut self) -> Result<T, tokio::task::JoinError> {
+        match self.0.as_mut() {
+            Some(h) => {
+                let r = h.await;
+                self.0 = None;
+                r
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(h) = &self.0 {
+            h.abort();
+        }
+    }
+}
+
 pub mod aider;
 pub mod amazon_q;
 pub mod amp;
@@ -516,13 +540,13 @@ pub async fn scan_all(opts: ScanAllOptions) -> Vec<UsageEvent> {
     let all: Arc<parking_lot::Mutex<Vec<UsageEvent>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
     let worker_count = concurrency.min(jobs.len().max(1));
-    let mut handles = Vec::with_capacity(worker_count);
+    let mut handles: Vec<AbortOnDrop<()>> = Vec::with_capacity(worker_count);
     for _ in 0..worker_count {
         let jobs = jobs.clone();
         let cursor = cursor.clone();
         let all = all.clone();
         let on_done = on_agent_done.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(AbortOnDrop(Some(tokio::spawn(async move {
             loop {
                 let i = cursor.fetch_add(1, Ordering::SeqCst);
                 if i >= jobs.len() {
@@ -532,7 +556,7 @@ pub async fn scan_all(opts: ScanAllOptions) -> Vec<UsageEvent> {
                 let t0 = now_ms();
                 let fut = (job.parse)(job.roots.clone());
                 // Run the parser as its own task so a panic is reported like a thrown error.
-                let task = tokio::spawn(async move {
+                let mut task = AbortOnDrop(Some(tokio::spawn(async move {
                     if timeout_ms > 0.0 {
                         match tokio::time::timeout(Duration::from_millis(timeout_ms as u64), fut).await {
                             Ok(r) => r,
@@ -541,8 +565,8 @@ pub async fn scan_all(opts: ScanAllOptions) -> Vec<UsageEvent> {
                     } else {
                         fut.await
                     }
-                });
-                let result: Result<Vec<UsageEvent>, String> = match task.await {
+                })));
+                let result: Result<Vec<UsageEvent>, String> = match task.join().await {
                     Ok(Ok(v)) => Ok(v),
                     Ok(Err(e)) => {
                         let msg = e.to_string();
@@ -581,9 +605,10 @@ pub async fn scan_all(opts: ScanAllOptions) -> Vec<UsageEvent> {
                 // Let HTTP/SSE/heartbeat run between heavy parsers (reduces UI freeze).
                 tokio::task::yield_now().await;
             }
-        }));
+        }))));
     }
-    futures::future::join_all(handles).await;
+    // Guards abort every worker (and its parser task) if this future is dropped by a scan deadline.
+    futures::future::join_all(handles.iter_mut().map(|h| h.join())).await;
 
     if !collect_all {
         return Vec::new();

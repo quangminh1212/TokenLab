@@ -488,7 +488,7 @@ fn sqlite_value(v: rusqlite::types::ValueRef<'_>) -> Value {
 }
 
 fn open_ro(db_path: &str) -> Option<rusqlite::Connection> {
-    rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+    super::open_readonly(db_path).ok()
 }
 
 fn query_rows(conn: &rusqlite::Connection, sql: &str) -> Option<Vec<Map<String, Value>>> {

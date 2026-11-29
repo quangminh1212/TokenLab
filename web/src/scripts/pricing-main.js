@@ -79,12 +79,12 @@ const ICONS = {
 
 function applyTheme(mode) {
   document.documentElement.classList.toggle('dark', mode === 'dark');
-  localStorage.setItem('tokenlab-theme', mode);
+  try { localStorage.setItem('tokenlab-theme', mode); } catch {}
   const btn = $('themeBtn');
   btn.innerHTML = mode === 'dark' ? ICONS.sun : ICONS.moon;
   btn.title = mode === 'dark' ? 'Light mode' : 'Dark mode';
 }
-applyTheme(localStorage.getItem('tokenlab-theme') === 'dark' ? 'dark' : 'light');
+applyTheme((() => { try { return localStorage.getItem('tokenlab-theme'); } catch { return null; } })() === 'dark' ? 'dark' : 'light');
 if ($('settingsBtn')) $('settingsBtn').innerHTML = ICONS.settings;
 $('pricingReload').innerHTML = ICONS.reload + '<span>Refresh</span>';
 $('pricingSave').innerHTML = ICONS.save + '<span>Save</span>';
@@ -468,8 +468,12 @@ function filteredModels() {
     if (provider && m.provider !== provider) return false;
     const rates = effectiveRates(m);
     const isCustom = rates.source === 'custom' || rates.source === 'draft';
-    const isSeen = seenSet.has((m.slug || '').toLowerCase()) || seenSet.has((m.id || '').toLowerCase())
-      || [...seenSet].some((s) => s.includes((m.slug || '').toLowerCase()));
+    // Only evaluated for the Seen filter, and exact-match only (substring match
+    // marked every model as seen when its slug was empty or very short).
+    const slugLc = (m.slug || '').toLowerCase();
+    const idLc = (m.id || '').toLowerCase();
+    const isSeen = quickFilter === 'seen'
+      && ((slugLc !== '' && seenSet.has(slugLc)) || (idLc !== '' && seenSet.has(idLc)));
     if (quickFilter === 'free') {
       const isFree = (Number(rates.input) === 0 && Number(rates.output) === 0) || m.free;
       if (!isFree) return false;
@@ -479,9 +483,16 @@ function filteredModels() {
     return true;
   });
 
+  const priced = sort === 'price-asc' || sort === 'price-desc';
+  const rateCache = priced ? new Map() : null;
+  const ratesOf = (m) => {
+    let r = rateCache.get(m);
+    if (!r) { r = effectiveRates(m); rateCache.set(m, r); }
+    return r;
+  };
   list = list.slice().sort((a, b) => {
-    const ra = effectiveRates(a);
-    const rb = effectiveRates(b);
+    const ra = priced ? ratesOf(a) : null;
+    const rb = priced ? ratesOf(b) : null;
     if (sort === 'name') return a.name.localeCompare(b.name);
     if (sort === 'price-asc') return (ra.input + ra.output) - (rb.input + rb.output);
     if (sort === 'price-desc') return (rb.input + rb.output) - (ra.input + ra.output);
@@ -541,9 +552,9 @@ function renderList() {
           </div>
         </div>
       </div>
-      <input class="price-input or-in" data-field="in" data-model="${id}" type="number" step="0.0001" min="0" value="${Number(rates.input)}" aria-label="Input $/1M" title="Input $/1M" />
-      <input class="price-input or-out" data-field="out" data-model="${id}" type="number" step="0.0001" min="0" value="${Number(rates.output)}" aria-label="Output $/1M" title="Output $/1M" />
-      <input class="price-input or-cache" data-field="cache" data-model="${id}" type="number" step="0.0001" min="0" value="${rates.cache != null ? Number(rates.cache) : ''}" aria-label="Cache $/1M" title="Cache $/1M" />
+      <input class="price-input or-in" data-field="in" data-model="${id}" type="number" step="0.0001" min="0" value="${Number(rates.input)}" aria-label="${displayName} input $/1M" title="Input $/1M" />
+      <input class="price-input or-out" data-field="out" data-model="${id}" type="number" step="0.0001" min="0" value="${Number(rates.output)}" aria-label="${displayName} output $/1M" title="Output $/1M" />
+      <input class="price-input or-cache" data-field="cache" data-model="${id}" type="number" step="0.0001" min="0" value="${rates.cache != null ? Number(rates.cache) : ''}" aria-label="${displayName} cache $/1M" title="Cache $/1M" />
     </article>`;
   }).join('');
 
@@ -625,26 +636,62 @@ async function loadPricing(opts = {}) {
   }
 }
 
-function collectDraftFromDom() {
-  $('modelList').querySelectorAll('.or-row[data-id]').forEach((card) => {
-    const model = (card.getAttribute('data-id') || '').toLowerCase();
-    if (!model) return;
-    pricingDraft[model] = {
-      inputPer1M: Number(card.querySelector('[data-field="in"]')?.value) || 0,
-      outputPer1M: Number(card.querySelector('[data-field="out"]')?.value) || 0,
-      cacheReadPer1M: Number(card.querySelector('[data-field="cache"]')?.value) || 0,
-    };
+/** Build a draft entry from a row's inputs. An empty cache field is omitted (not 0). */
+function parseRate(raw) {
+  const t = String(raw ?? '').trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** Returns null while input/output are empty, non-numeric or negative (never saves a half-typed 0). */
+function draftFromRow(card) {
+  const inV = parseRate(card.querySelector('[data-field="in"]')?.value);
+  const outV = parseRate(card.querySelector('[data-field="out"]')?.value);
+  if (inV === null || outV === null) return null;
+  const d = {
+    inputPer1M: inV,
+    outputPer1M: outV,
+  };
+  const cache = card.querySelector('[data-field="cache"]')?.value;
+  if (cache != null && String(cache).trim() !== '') {
+    const c = parseRate(cache);
+    if (c === null) return null; // negative / non-numeric cache rate: never save
+    d.cacheReadPer1M = c;
+  }
+  return d;
+}
+
+/** After a live save, reflect custom state on edited rows without rebuilding the list. */
+function markRowsCustomInPlace(ids) {
+  const rows = $('modelList').querySelectorAll('.or-row[data-id]');
+  rows.forEach((row) => {
+    const id = (row.getAttribute('data-id') || '').toLowerCase();
+    if (!ids.includes(id)) return;
+    row.classList.add('is-custom');
+    const title = row.querySelector('.or-card-title-row');
+    if (!title) return;
+    const badge = title.querySelector('.or-badge.custom');
+    if (badge) badge.textContent = 'custom';
+    else {
+      const el = document.createElement('span');
+      el.className = 'or-badge custom';
+      el.textContent = 'custom';
+      title.appendChild(el);
+    }
   });
 }
 
 let liveTimer = null;
 let liveSaving = false;
 let liveQueued = false;
+let liveQueuedManual = false;
 
 async function pushRatesLive(opts = {}) {
   const { manual = false } = opts;
   if (liveSaving) {
     liveQueued = true;
+    liveQueuedManual = liveQueuedManual || manual;
     return;
   }
   if (!customRatesLoaded) {
@@ -652,8 +699,9 @@ async function pushRatesLive(opts = {}) {
     setStatus('Not loaded yet. Select Refresh to fetch prices.');
     return;
   }
-  collectDraftFromDom();
-  const custom = { ...customRates, ...pricingDraft };
+  // Only rows the user actually touched are in pricingDraft (see input handler).
+  const snapshot = { ...pricingDraft };
+  const custom = { ...customRates, ...snapshot };
   liveSaving = true;
   if (manual) $('pricingSave').disabled = true;
   setStatus(manual ? 'Saving\u2026' : 'Updating\u2026');
@@ -668,7 +716,10 @@ async function pushRatesLive(opts = {}) {
     if (!resp.ok || !res || res.error || typeof res.customRates !== 'object' || res.customRates === null) {
       throw new Error('save failed');
     }
-    pricingDraft = {};
+    // Drop only drafts that were sent and not edited again while in flight.
+    for (const k of Object.keys(snapshot)) {
+      if (pricingDraft[k] === snapshot[k]) delete pricingDraft[k];
+    }
     customRates = res.customRates || {};
     setStatus(manual
       ? `Saved \u00B7 ${Object.keys(customRates).length} custom`
@@ -678,13 +729,17 @@ async function pushRatesLive(opts = {}) {
       const c = customRates[m.id.toLowerCase()] || customRates[(m.slug || '').toLowerCase()];
       return {
         ...m,
-        source: c ? 'custom' : 'openrouter',
+        // Keep seen/bundled/etc. badges when no custom rate applies.
+        source: c ? 'custom' : (m.source && m.source !== 'custom' && m.source !== 'draft' ? m.source : 'openrouter'),
         inputPer1M: c?.inputPer1M ?? m.inputPer1M,
         outputPer1M: c?.outputPer1M ?? m.outputPer1M,
         cacheReadPer1M: c?.cacheReadPer1M ?? m.cacheReadPer1M,
       };
     });
-    renderList();
+    // Never rebuild rows mid-edit: it drops focus and reverts in-flight edits.
+    const editing = document.activeElement && $('modelList').contains(document.activeElement);
+    if (editing || Object.keys(pricingDraft).length) markRowsCustomInPlace(Object.keys(snapshot));
+    else renderList();
   } catch {
     setStatus(manual ? 'Couldn\'t save prices. Try again.' : 'Couldn\'t update prices. Try again.');
   } finally {
@@ -692,7 +747,9 @@ async function pushRatesLive(opts = {}) {
     if (manual) $('pricingSave').disabled = false;
     if (liveQueued) {
       liveQueued = false;
-      void pushRatesLive({ manual: false });
+      const queuedManual = liveQueuedManual;
+      liveQueuedManual = false;
+      void pushRatesLive({ manual: queuedManual });
     }
   }
 }
@@ -708,11 +765,20 @@ $('modelList').addEventListener('input', (e) => {
   const model = (inp.getAttribute('data-model') || '').toLowerCase();
   if (!model) return;
   const card = inp.closest('.or-row');
-  pricingDraft[model] = {
-    inputPer1M: Number(card.querySelector('[data-field="in"]')?.value) || 0,
-    outputPer1M: Number(card.querySelector('[data-field="out"]')?.value) || 0,
-    cacheReadPer1M: Number(card.querySelector('[data-field="cache"]')?.value) || 0,
-  };
+  const draft = draftFromRow(card);
+  card.querySelectorAll('[data-field="in"], [data-field="out"]').forEach((el) => {
+    el.setAttribute('aria-invalid', parseRate(el.value) === null ? 'true' : 'false');
+  });
+  card.querySelectorAll('[data-field="cache"]').forEach((el) => {
+    const bad = String(el.value).trim() !== '' && parseRate(el.value) === null;
+    el.setAttribute('aria-invalid', bad ? 'true' : 'false');
+  });
+  if (draft === null) {
+    // Empty, non-numeric or negative: keep the last valid draft, never persist 0.
+    setStatus('Enter a rate of 0 or more');
+    return;
+  }
+  pricingDraft[model] = draft;
   setStatus('Typing\u2026');
   scheduleLivePush();
 });
@@ -738,6 +804,7 @@ if (providerMenu) {
     const lab = opt.querySelector('.or-prov-dd-opt-label')?.textContent || val || 'All providers';
     setProviderFilterValue(val, lab);
     closeProviderMenu();
+    if (providerBtn) providerBtn.focus();
     renderList();
   });
 }
@@ -746,14 +813,45 @@ document.addEventListener('click', (e) => {
   if (wrap && !wrap.contains(e.target)) closeProviderMenu();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeProviderMenu();
+  const menu = $('providerFilterMenu');
+  const btn = $('providerFilterBtn');
+  const isOpen = menu && !menu.hidden;
+  if (e.key === 'Escape' && isOpen) {
+    closeProviderMenu();
+    if (btn) btn.focus();
+    return;
+  }
+  if (!menu) return;
+  const opts = [...menu.querySelectorAll('[role="option"]')];
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+    if (!isOpen) {
+      if (document.activeElement === btn && e.key !== 'Home' && e.key !== 'End') {
+        e.preventDefault();
+        openProviderMenu();
+        (menu.querySelector('[aria-selected="true"]') || opts[0])?.focus();
+      }
+      return;
+    }
+    if (!opts.length) return;
+    e.preventDefault();
+    const i = opts.indexOf(document.activeElement);
+    let n = i;
+    if (e.key === 'ArrowDown') n = i < 0 ? 0 : Math.min(opts.length - 1, i + 1);
+    else if (e.key === 'ArrowUp') n = i < 0 ? opts.length - 1 : Math.max(0, i - 1);
+    else if (e.key === 'Home') n = 0;
+    else n = opts.length - 1;
+    opts[n].focus();
+  }
 });
 
 document.querySelector('.or-filter-group').onclick = (e) => {
   const btn = e.target.closest('.or-chip');
   if (!btn) return;
   quickFilter = btn.getAttribute('data-filter') || 'all';
-  document.querySelectorAll('.or-chip').forEach((b) => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('.or-chip').forEach((b) => {
+    b.classList.toggle('active', b === btn);
+    b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+  });
   renderList();
 };
 
@@ -762,11 +860,25 @@ $('priceAdd').onclick = () => {
   const model = raw.includes('/') ? raw : (normalizeModelName(raw) || raw);
   if (!model) return;
   const key = model.toLowerCase();
+  const addIn = parseRate($('priceIn').value);
+  const addOut = parseRate($('priceOut').value);
+  if (addIn === null || addOut === null) {
+    setStatus('Enter input and output rates of 0 or more');
+    return;
+  }
   pricingDraft[key] = {
-    inputPer1M: Number($('priceIn').value) || 0,
-    outputPer1M: Number($('priceOut').value) || 0,
-    cacheReadPer1M: Number($('priceCache').value) || 0,
+    inputPer1M: addIn,
+    outputPer1M: addOut,
   };
+  if (String($('priceCache').value).trim() !== '') {
+    const addCache = parseRate($('priceCache').value);
+    if (addCache === null) {
+      delete pricingDraft[key];
+      setStatus('Cache rate must be 0 or more');
+      return;
+    }
+    pricingDraft[key].cacheReadPer1M = addCache;
+  }
   // Ensure visible in list
   if (!openrouter.some((m) => m.id.toLowerCase() === key || (m.slug || '').toLowerCase() === key)) {
     openrouter.unshift({
@@ -793,11 +905,22 @@ $('priceAdd').onclick = () => {
 
 $('pricingReload').onclick = async () => {
   if (liveTimer) clearTimeout(liveTimer);
-  pricingDraft = {};
   const btn = $('pricingReload');
   if (btn.disabled) return;
   btn.disabled = true;
   try {
+    // Never discard pending edits: flush them first and wait for any in-flight
+    // save so the reload cannot race the PUT.
+    if (Object.keys(pricingDraft).length || liveSaving) {
+      await pushRatesLive({ manual: true });
+      for (let i = 0; i < 600 && (liveSaving || liveQueued); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (Object.keys(pricingDraft).length) {
+        setStatus('Unsaved edits could not be saved. Fix them or retry before refreshing.');
+        return;
+      }
+    }
     // loadPricing({refresh:true}) already forces the OpenRouter fetch server-side.
     await loadPricing({ refresh: true });
   } finally {

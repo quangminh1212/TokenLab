@@ -942,6 +942,10 @@ pub struct UsageEvent {
     pub cache_read_tokens: f64,
     #[serde(default, with = "jsnum")]
     pub cache_write_tokens: f64,
+    /// Subset of `cache_write_tokens` written to the 1-hour ephemeral cache
+    /// (billed at 2x input instead of 1.25x). 0 / absent for every other row.
+    #[serde(default, skip_serializing_if = "is_zero_f64", with = "jsnum")]
+    pub cache_write_1h_tokens: f64,
     #[serde(default, with = "jsnum")]
     pub total_tokens: f64,
     #[serde(default, serialize_with = "jsnum::ser_opt", deserialize_with = "jsnum::de_opt")]
@@ -980,6 +984,10 @@ pub struct UsageEvent {
     pub cost_parity_gap: Option<bool>,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    !v.is_finite() || *v == 0.0
+}
+
 impl Default for UsageEvent {
     fn default() -> Self {
         UsageEvent {
@@ -991,6 +999,7 @@ impl Default for UsageEvent {
             output_tokens: 0.0,
             cache_read_tokens: 0.0,
             cache_write_tokens: 0.0,
+            cache_write_1h_tokens: 0.0,
             total_tokens: 0.0,
             estimated_cost: None,
             currency: IStr::new("USD"),

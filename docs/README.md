@@ -15,11 +15,8 @@ This directory contains comprehensive documentation for the TokenLab project.
   - Adding new agent support
 
 - **[SECURITY.md](SECURITY.md)** - Security policy and vulnerability reporting
-  - Supported versions
-  - How to report vulnerabilities
-  - Security best practices
-  - Known security considerations
-  - Dependency security
+  - Threat model (localhost only, Host/Origin checks, token storage)
+  - How to report vulnerabilities (GitHub private advisories)
 
 - **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)** - Community code of conduct
   - Our pledge
@@ -29,11 +26,13 @@ This directory contains comprehensive documentation for the TokenLab project.
 
 ### Project Documentation
 
-- **[CHANGELOG.md](CHANGELOG.md)** - Version history and changes
-  - Release notes
-  - New features
-  - Bug fixes
-  - Breaking changes
+- **[MCP.md](MCP.md)** - The `tokenlab mcp` server: tools, client setup, privacy
+
+- **[DESIGN.md](DESIGN.md)** - UI design brief for the Astro dashboard
+
+- **[litellm-cache-accounting.md](litellm-cache-accounting.md)** - How LiteLLM cache tokens are counted
+
+- **[CHANGELOG.md](CHANGELOG.md)** - Pointer to the single changelog in the repository root (`../CHANGELOG.md`)
 
 - **[AUTHORS.md](AUTHORS.md)** - Project contributors
   - Core contributors
@@ -54,7 +53,9 @@ docs/
 ├── CONTRIBUTING.md       # Contribution guidelines
 ├── SECURITY.md           # Security policy
 ├── CODE_OF_CONDUCT.md    # Community guidelines
-├── CHANGELOG.md          # Version history
+├── CHANGELOG.md          # Pointer to ../CHANGELOG.md
+├── MCP.md                # MCP server
+├── DESIGN.md             # UI design brief
 ├── AUTHORS.md            # Contributors
 └── ATTRIBUTION.md        # Third-party attributions
 ```
@@ -63,8 +64,8 @@ docs/
 
 - **Main README**: [../README.md](../README.md)
 - **Electron Documentation**: [../electron/README.md](../electron/README.md)
-- **GitHub Repository**: https://github.com/quangminh1212/XLab_Token
-- **Issue Tracker**: https://github.com/quangminh1212/XLab_Token/issues
+- **GitHub Repository**: https://github.com/quangminh1212/TokenLab
+- **Issue Tracker**: https://github.com/quangminh1212/TokenLab/issues
 
 ## Documentation Standards
 

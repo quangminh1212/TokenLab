@@ -58,6 +58,7 @@ fn sample(n: usize) -> Vec<UsageEvent> {
             output_tokens: (i % 7) as f64,
             cache_read_tokens: if i % 4 == 0 { 123456789012.0 } else { 0.0 },
             cache_write_tokens: 0.5 * (i % 3) as f64,
+            cache_write_1h_tokens: if i % 5 == 2 { 0.25 } else { 0.0 },
             total_tokens: 0.0,
             estimated_cost: if i % 5 == 0 { None } else { Some(i as f64 * 0.000123) },
             currency: IStr::new("USD"),

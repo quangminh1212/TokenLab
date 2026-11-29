@@ -4,14 +4,13 @@ This project is developed and maintained by the TokenLab community.
 
 ## Core Contributors
 
-- **XLab** - Project lead and primary maintainer
 - **quangminh1212** - Original author and maintainer
 
 ## Contributors
 
 Thank you to all the people who have contributed to this project:
 
-- [Your Name Here] - Contribution description
+- Add yourself in your pull request (name or GitHub handle, one line).
 
 ## Acknowledgments
 
@@ -28,3 +27,5 @@ If you have contributed to this project and would like to be listed here:
 2. Submit a pull request with your changes
 
 We appreciate all contributions, whether they are code, documentation, bug reports, or feature suggestions!
+
+This project was formerly named "XLab Token"; that name and its XLab-branded contact addresses are no longer used.

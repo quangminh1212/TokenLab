@@ -537,7 +537,7 @@ impl Ctx {
                 // Unchanged rollouts come from the previous scan (scan_index).
                 crate::util::scan_index::events_for_file(AgentId::Codex, &f, || async {
                     let mut produced = Vec::new();
-                    if let Some(rows) = read_jsonl_cached(&f, None).await? {
+                    if let Some(rows) = read_rollout_capped(&f).await? {
                         parse_jsonl_rows(&mut produced, &rows, &f, file_mtime_ms);
                     }
                     Ok(produced)
@@ -551,6 +551,22 @@ impl Ctx {
         self.remember_signature(file, &signature);
         Ok(())
     }
+}
+
+/// Rollouts above this size are skipped (a parsed `Value` tree is ~6x the source, and two files
+/// parse concurrently). Logged so a skipped file is never silently treated as empty.
+const MAX_ROLLOUT_BYTES: u64 = 256 * 1024 * 1024;
+
+async fn read_rollout_capped(file: &str) -> anyhow::Result<Option<std::sync::Arc<Vec<Value>>>> {
+    let rows = read_jsonl_cached(file, Some(MAX_ROLLOUT_BYTES)).await?;
+    if rows.is_none() {
+        if let Some(st) = stamp_file(file).await {
+            if st.size > MAX_ROLLOUT_BYTES {
+                eprintln!("[tokenlab] codex: skipping {} ({} bytes > {} byte cap)", file, st.size, MAX_ROLLOUT_BYTES);
+            }
+        }
+    }
+    Ok(rows)
 }
 
 fn walk_match_name(n: &str, full: &str) -> bool {
@@ -790,9 +806,7 @@ fn sql_text(v: Option<&SqlVal>) -> Option<&str> {
 /// Read the thread rows of one state DB. `None` means: skip this DB (any error / no thread table).
 fn read_thread_rows(db_path: &str) -> Option<(ThreadRows, ThreadCols)> {
     use rusqlite::types::ValueRef;
-    use rusqlite::{Connection, OpenFlags};
-
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let conn = super::shared::open_readonly(db_path).ok()?;
     let tables: Vec<String> = {
         let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'").ok()?;
         let it = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
@@ -921,7 +935,7 @@ struct ThreadCols {
 }
 
 /// `coerceSqliteTime`; `None` models the RangeError that `toISOString` throws.
-fn coerce_sqlite_time(v: Option<&SqlVal>) -> Option<String> {
+fn coerce_sqlite_time(v: Option<&SqlVal>, fallback_file: &str) -> Option<String> {
     match v {
         Some(SqlVal::Text(s)) if !js_trim(s).is_empty() => {
             let ms = js_date_parse(s);
@@ -948,7 +962,8 @@ fn coerce_sqlite_time(v: Option<&SqlVal>) -> Option<String> {
         }
         _ => {}
     }
-    to_iso_string(now_ms())
+    // No usable time: use the DB file mtime so a rescan does not re-date the row to today.
+    crate::agents::shared::usage_fields::file_mtime_iso(fallback_file).or_else(|| to_iso_string(now_ms()))
 }
 
 async fn parse_codex_sqlite_state(root: &str, seen_rollouts: &mut HashSet<String>) -> Vec<UsageEvent> {
@@ -1016,7 +1031,7 @@ async fn parse_codex_sqlite_state(root: &str, seen_rollouts: &mut HashSet<String
                 .unwrap_or_else(|| "codex".to_string());
             let cwd = cols.cwd_col.as_ref().and_then(|c| sql_text(tr.get(row, c))).map(|s| s.to_string());
             let time_src = tr.get(row, &updated_key).or_else(|| tr.get(row, &created_key));
-            let ts = match coerce_sqlite_time(time_src) {
+            let ts = match coerce_sqlite_time(time_src, &db_path) {
                 Some(t) => t,
                 None => break, // RangeError aborts this DB; earlier events are kept
             };
@@ -1025,8 +1040,7 @@ async fn parse_codex_sqlite_state(root: &str, seen_rollouts: &mut HashSet<String
                 db_path.to_lowercase().as_str(),
                 "thread",
                 tid.as_str(),
-                js_num_to_string(tokens).as_str(),
-            ]);
+            ]); // no token total in the id: a growing thread updates its row instead of duplicating
 
             if tokens.is_finite() && tokens > 0.0 {
                 events.push(apply_pricing(UsageEvent {
@@ -1063,7 +1077,7 @@ async fn parse_codex_sqlite_state(root: &str, seen_rollouts: &mut HashSet<String
                                 &rollout_path,
                                 move || async move {
                                     let mut produced = Vec::new();
-                                    if let Some(rows) = read_jsonl_cached(&rp2, None).await? {
+                                    if let Some(rows) = read_rollout_capped(&rp2).await? {
                                         parse_jsonl_rows(&mut produced, &rows, &rp2, mtime);
                                     }
                                     Ok(produced)
@@ -1266,6 +1280,7 @@ fn parse_jsonl_rows(events: &mut Vec<UsageEvent>, rows: &[Value], file: &str, fi
 
     let mut idx: i64 = 0;
     let (mut last_in, mut last_out, mut last_cr, mut last_cw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut last_total_sig: Option<String> = None;
     let mut model: Option<String> = None;
     let mut workspace: Option<String> = None;
     let mut cumulative_mode: Option<bool> = None;
@@ -1365,6 +1380,17 @@ fn parse_jsonl_rows(events: &mut Vec<UsageEvent>, rows: &[Value], file: &str, fi
         let mut usage_obj: Option<&Value> = usage_result.map(|u| u.0);
 
         if token_count_snapshot {
+            // Codex re-emits identical token_count rows (rate-limit/status
+            // updates); an unchanged cumulative total means no new usage.
+            if let Some(total) = gv(info, "total_token_usage") {
+                if total.is_object() {
+                    let sig = total.to_string();
+                    if last_total_sig.as_deref() == Some(sig.as_str()) {
+                        continue;
+                    }
+                    last_total_sig = Some(sig);
+                }
+            }
             let last_usage = gv(info, "last_token_usage");
             let last_buckets = codex_buckets(last_usage);
             if record_count > 0 && last_buckets.is_some() {
@@ -1441,6 +1467,12 @@ fn parse_jsonl_rows(events: &mut Vec<UsageEvent>, rows: &[Value], file: &str, fi
                 output = d_out;
                 cache_read = d_cr;
                 cache_write = d_cw;
+            } else if cumulative_mode == Some(true) && input < last_in && output < last_out {
+                // Counter dropped (new session / compaction): new value is a fresh baseline.
+                last_in = input;
+                last_out = output;
+                last_cr = cache_read;
+                last_cw = cache_write;
             } else if cumulative_mode != Some(true) {
                 last_in = 0.0;
                 last_out = 0.0;

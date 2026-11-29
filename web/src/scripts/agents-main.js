@@ -119,13 +119,13 @@ const ICONS = {
 
 function applyTheme(mode) {
   document.documentElement.classList.toggle('dark', mode === 'dark');
-  localStorage.setItem('tokenlab-theme', mode);
+  try { localStorage.setItem('tokenlab-theme', mode); } catch {}
   const btn = $('themeBtn');
   btn.innerHTML = mode === 'dark' ? ICONS.sun : ICONS.moon;
   btn.title = mode === 'dark' ? 'Light mode' : 'Dark mode';
   btn.setAttribute('aria-label', mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode');
 }
-applyTheme(localStorage.getItem('tokenlab-theme') === 'dark' ? 'dark' : 'light');
+applyTheme((() => { try { return localStorage.getItem('tokenlab-theme'); } catch { return null; } })() === 'dark' ? 'dark' : 'light');
 $('settingsBtn').innerHTML = ICONS.settings;
 function setRefreshIdle() {
   $('refresh').disabled = false;
@@ -275,10 +275,12 @@ function renderProviders() {
 }
 
 /** Category sections default collapsed; expand on click. Auto-open when searching/filtering. */
+const openSections = new Set();
+
 function sectionHtml(title, members) {
   const id = 'sec-' + String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-');
   const q = ($('providerSearch').value || '').trim();
-  const forceOpen = q.length > 0 || currentFilter !== 'all';
+  const forceOpen = q.length > 0 || currentFilter !== 'all' || openSections.has(id);
   const collapsed = forceOpen ? '' : ' is-collapsed';
   const expanded = forceOpen ? 'true' : 'false';
   const hidden = forceOpen ? '' : ' hidden';
@@ -343,6 +345,9 @@ async function load() {
   }
 }
 
+let lastRenderSig = '';
+let lastProgressLoad = 0;
+
 async function loadOnce() {
   const since = sinceParam();
   const agentStatsQ = new URLSearchParams({ groupBy: 'agent', sort: 'cost' });
@@ -367,7 +372,11 @@ async function loadOnce() {
       tokensByAgent[g.key] = g.totalTokens || 0;
     }
     agentState = agents.agents || [];
-    renderProviders();
+    const sig = JSON.stringify([costByAgent, tokensByAgent, agentState]);
+    if (sig !== lastRenderSig) {
+      lastRenderSig = sig;
+      renderProviders();
+    }
     if (awaitingData) scheduleScanPoll();
   } catch (e) {
     $('meta').innerHTML = '<span class="err">Server unreachable. Start TokenLab, then reload.</span>';
@@ -381,6 +390,7 @@ $('filterTabs').onclick = (e) => {
   currentFilter = btn.dataset.filter;
   for (const b of $('filterTabs').querySelectorAll('button')) {
     b.classList.toggle('active', b === btn);
+    b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
   }
   renderProviders();
 };
@@ -390,6 +400,11 @@ $('providerSections').onclick = (e) => {
   const sec = head.closest('.provider-section');
   if (!sec) return;
   const open = sec.classList.toggle('is-collapsed') === false;
+  const secId = sec.getAttribute('data-section');
+  if (secId) {
+    if (open) openSections.add(secId);
+    else openSections.delete(secId);
+  }
   head.setAttribute('aria-expanded', open ? 'true' : 'false');
   const grid = sec.querySelector('.provider-grid');
   if (grid) grid.hidden = !open;
@@ -400,16 +415,25 @@ $('refresh').onclick = async () => {
   setRefreshBusy('Scanning\u2026');
   try {
     // Background scan - do not block UI for 10-20s
-    await fetch('/api/scan?async=1', { method: 'POST' });
+    const res = await fetch('/api/scan?async=1', {
+      method: 'POST',
+      ...(typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(10000) } : {}),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     awaitingData = true;
     scheduleScanPoll();
     await load();
+  } catch {
+    setRefreshBusy('Scan failed. Try again.');
+    await new Promise((r) => setTimeout(r, 2500));
   } finally {
     setRefreshIdle();
   }
 };
 load();
-setInterval(load, 30000);
+setInterval(() => { if (!document.hidden) void load(); }, 30000);
+// One catch-up load when a hidden tab becomes visible again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void load(); });
 
 // Quiet reload on pricing changes + scan completion
 let pricingRevision = 0;
@@ -440,7 +464,11 @@ try {
         }
         if (msg.reason === 'progress') {
           if ((msg.eventCount || 0) > 0) awaitingData = false;
-          void load();
+          const nowMs = Date.now();
+          if (nowMs - lastProgressLoad >= 2500) {
+            lastProgressLoad = nowMs;
+            void load();
+          }
           return;
         }
         if (typeof msg.revision === 'number') scanRevision = msg.revision;

@@ -153,3 +153,75 @@ fn a_forced_reprice_keeps_a_gapless_rows_gateway_cost_out_of_the_table() {
     assert_eq!(out[0].estimated_cost, Some(20.5));
     assert_eq!(out[0].cost_parity_gap, None);
 }
+
+// ---- 1h ephemeral cache-write bucket, machine_scope, currency ----
+
+#[test]
+fn one_hour_cache_write_costs_twice_input_rate() {
+    // claude-sonnet-4: input $3 -> 1h write $6/1M; 5m write $3.75/1M.
+    let p = price_cost_parts_1h(Some("claude-sonnet-4"), 0.0, 0.0, 0.0, 1000.0, 1000.0, None);
+    assert!((p.table_total - 1000.0 * 3.0 * 2.0 / 1e6).abs() < 1e-12, "{}", p.table_total);
+    // Mixed: 600 at 5m + 400 at 1h.
+    let p = price_cost_parts_1h(Some("claude-sonnet-4"), 0.0, 0.0, 0.0, 1000.0, 400.0, None);
+    assert!((p.table_total - (600.0 * 3.75 + 400.0 * 6.0) / 1e6).abs() < 1e-12);
+    // No 1h bucket == the legacy 5m price (backward compatible).
+    let legacy = price_cost_parts(Some("claude-sonnet-4"), 0.0, 0.0, 0.0, 1000.0, None);
+    let zero = price_cost_parts_1h(Some("claude-sonnet-4"), 0.0, 0.0, 0.0, 1000.0, 0.0, None);
+    assert_eq!(legacy.table_total, zero.table_total);
+    // A 1h bucket larger than total writes is clamped (never prices tokens that do not exist).
+    let p = price_cost_parts_1h(Some("claude-sonnet-4"), 0.0, 0.0, 0.0, 100.0, 5000.0, None);
+    assert!((p.table_total - 100.0 * 6.0 / 1e6).abs() < 1e-12);
+    // Negative / NaN buckets are ignored.
+    let p = price_cost_parts_1h(Some("claude-sonnet-4"), 0.0, 0.0, 0.0, 100.0, f64::NAN, None);
+    assert!((p.table_total - 100.0 * 3.75 / 1e6).abs() < 1e-12);
+}
+
+#[test]
+fn apply_pricing_and_reprice_use_the_one_hour_bucket_and_keep_machine_scope() {
+    let e = UsageEvent {
+        id: "h1".into(),
+        model: Some("claude-sonnet-4".into()),
+        cache_write_tokens: 1000.0,
+        cache_write_1h_tokens: 1000.0,
+        machine_scope: Some("other-pc".into()),
+        estimated_cost: None,
+        ..Default::default()
+    };
+    let priced = apply_pricing(e.clone());
+    assert!((priced.estimated_cost.unwrap() - 0.006).abs() < 1e-12);
+    assert_eq!(priced.cache_write_1h_tokens, 1000.0);
+    let out = reprice_events(&[priced], true);
+    assert_eq!(out[0].machine_scope.as_deref(), Some("other-pc"), "reprice must not drop machine_scope");
+    assert_eq!(out[0].cache_write_1h_tokens, 1000.0);
+    assert!((out[0].estimated_cost.unwrap() - 0.006).abs() < 1e-12);
+}
+
+#[test]
+fn event_json_round_trips_the_one_hour_bucket_and_defaults_to_zero() {
+    let old: UsageEvent =
+        serde_json::from_str(r#"{"id":"a","agent":"claude-code","inputTokens":1,"cacheWriteTokens":5}"#).unwrap();
+    assert_eq!(old.cache_write_1h_tokens, 0.0);
+    let s = serde_json::to_string(&old).unwrap();
+    assert!(!s.contains("cacheWrite1h"), "zero bucket must not change the public JSON shape: {s}");
+    let with: UsageEvent = serde_json::from_str(
+        r#"{"id":"a","agent":"claude-code","cacheWriteTokens":5,"cacheWrite1hTokens":3}"#,
+    )
+    .unwrap();
+    assert_eq!(with.cache_write_1h_tokens, 3.0);
+    let back: UsageEvent = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+    assert_eq!(back.cache_write_1h_tokens, 3.0);
+}
+
+#[test]
+fn events_are_always_labelled_usd() {
+    // Rates and router costs are USD with no FX conversion: never relabel them.
+    let e = UsageEvent {
+        id: "c1".into(),
+        model: Some("claude-sonnet-4".into()),
+        input_tokens: 1000.0,
+        currency: "VND".into(),
+        estimated_cost: None,
+        ..Default::default()
+    };
+    assert_eq!(apply_pricing(e).currency.as_str(), "USD");
+}

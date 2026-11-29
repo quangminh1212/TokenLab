@@ -201,7 +201,7 @@ fn parse_opencode_record(
         );
     }
 
-    let extracted = extract_token_buckets(Some(&Value::Object(normalized)));
+    let extracted = extract_token_buckets(Some(&Value::Object(normalized))).map(TokenBuckets::net);
     let reported_total = num_of(first_value(&[gv(usage, "total"), gv(usage, "total_tokens"), gv(usage, "totalTokens")]));
     let mut buckets: Option<TokenBuckets> = extracted;
     let mut estimated = false;
@@ -437,10 +437,7 @@ async fn parse_open_code_database(db_path: String, index: EventIndex) -> EventIn
 }
 
 fn parse_open_code_database_blocking(db_path: &str, index: &mut EventIndex) -> rusqlite::Result<()> {
-    let conn = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = super::shared::open_readonly(db_path)?;
     let tables = query_rows(&conn, "SELECT name FROM sqlite_master WHERE type = 'table'")?;
     let table_names: HashSet<String> = tables
         .iter()

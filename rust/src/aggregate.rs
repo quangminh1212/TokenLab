@@ -5,7 +5,7 @@
 //! `Map` + stable `Array.prototype.sort` semantics (insertion-ordered maps,
 //! stable sorts) so output is numerically and positionally identical.
 
-use crate::pricing::{get_rate_for_model, price_cost_parts, price_cost_parts_with_rate, CostParts};
+use crate::pricing::{get_rate_for_model, price_cost_parts_1h, price_cost_parts_with_rate_1h, CostParts};
 use crate::types::{jsnum, AgentId, GroupBy, GroupRow, Period, StatsResult, TokenTotals, UsageEvent};
 use crate::util::{
     normalize_agent_id, normalize_model_for_agent, now_ms, or_zero, to_iso_string,
@@ -108,12 +108,13 @@ fn event_request_count(e: &UsageEvent) -> f64 {
 
 fn parts_for(e: &UsageEvent) -> CostParts {
     let model = normalize_model_for_agent(e.model.as_deref(), Some(e.agent.as_str()));
-    price_cost_parts(
+    price_cost_parts_1h(
         model.as_deref(),
         or_zero(e.input_tokens),
         or_zero(e.output_tokens),
         or_zero(e.cache_read_tokens),
         or_zero(e.cache_write_tokens),
+        or_zero(e.cache_write_1h_tokens),
         e.estimated_cost,
     )
 }
@@ -209,7 +210,88 @@ fn iso_prefix(ms: f64, n: usize) -> Option<String> {
     to_iso_string(ms).map(|s| s.chars().take(n).collect())
 }
 
-fn group_key(e: &UsageEvent, by: GroupBy, ts_ms: Option<f64>, all_time_model_aliases: bool) -> String {
+/// Time zone used for day/hour bucket keys: the configured one, so a bucket
+/// matches the "Today" bound (`start_of_day_in_time_zone`). Unit tests use UTC
+/// unless overridden, so results do not depend on the host zone.
+fn bucket_tz() -> String {
+    if let Some(tz) = BUCKET_TZ_OVERRIDE.lock().clone() {
+        return tz;
+    }
+    #[cfg(test)]
+    {
+        "UTC".to_string()
+    }
+    #[cfg(not(test))]
+    {
+        match crate::config::get_config_sync().timezone.as_deref() {
+            Some(tz) if !tz.trim().is_empty() => tz.trim().to_string(),
+            _ => "local".to_string(),
+        }
+    }
+}
+
+static BUCKET_TZ_OVERRIDE: once_cell::sync::Lazy<parking_lot::Mutex<Option<String>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+
+/// Pin the day/hour bucket zone (tests); `None` restores the configured zone.
+pub fn set_bucket_tz_override(tz: Option<&str>) {
+    *BUCKET_TZ_OVERRIDE.lock() = tz.map(|s| s.to_string());
+}
+
+/// Offset (ms, east positive) of `tz` at UTC instant `t`; unknown zones fall
+/// back to the host zone like `start_of_day_in_time_zone`.
+fn tz_offset_ms(t: f64, tz: &str) -> f64 {
+    match tz {
+        "UTC" | "Etc/UTC" => 0.0,
+        "" | "local" => crate::util::local_offset_at_utc(t),
+        z => crate::util::zone_offset_ms(t, z).unwrap_or_else(|| crate::util::local_offset_at_utc(t)),
+    }
+}
+
+/// Timestamps at or before the epoch come from unparsable values (the sorted
+/// index maps NaN to 0); they never get a day/hour bucket.
+fn has_real_time(t: f64) -> bool {
+    t.is_finite() && t > 0.0
+}
+
+/// (day key, hour key) of `t` in `tz`, cached per local hour.
+struct BucketKeys {
+    tz: String,
+    off_hb: i64,
+    off: f64,
+    key_hb: i64,
+    day: String,
+    hour: String,
+}
+
+impl BucketKeys {
+    fn new(tz: &str) -> BucketKeys {
+        BucketKeys { tz: tz.to_string(), off_hb: i64::MIN, off: 0.0, key_hb: i64::MIN, day: String::new(), hour: String::new() }
+    }
+    fn keys(&mut self, t: f64) -> (&str, &str) {
+        let ub = (t / 3_600_000.0).floor() as i64;
+        if self.off_hb != ub {
+            self.off = tz_offset_ms(t, &self.tz);
+            self.off_hb = ub;
+        }
+        let local = t + self.off;
+        let lb = (local / 3_600_000.0).floor() as i64;
+        if self.key_hb != lb {
+            self.key_hb = lb;
+            self.day = iso_prefix(local, 10).unwrap_or_default();
+            self.hour = format!("{}:00", iso_prefix(local, 13).unwrap_or_default());
+        }
+        (self.day.as_str(), self.hour.as_str())
+    }
+}
+
+/// Cut-off for events dated in the future (clock skew / bad zones); one rule for
+/// the precomputed and the on-demand paths.
+fn future_cutoff() -> f64 {
+    now_ms() + 5_000.0
+}
+
+fn group_key(e: &UsageEvent, by: GroupBy, ts_ms: Option<f64>, all_time_model_aliases: bool, tz: &str) -> String {
     match by {
         GroupBy::Agent => return e.agent.as_str().to_string(),
         GroupBy::Model => return model_group_key(e, all_time_model_aliases),
@@ -219,15 +301,16 @@ fn group_key(e: &UsageEvent, by: GroupBy, ts_ms: Option<f64>, all_time_model_ali
         Some(t) if t.is_finite() => t,
         _ => e.timestamp.js_ms(),
     };
-    if !t.is_finite() {
+    if !has_real_time(t) {
         return "unknown".to_string();
     }
+    let local = t + tz_offset_ms(t, tz);
     match by {
-        GroupBy::Day => match iso_prefix(t, 10) {
+        GroupBy::Day => match iso_prefix(local, 10) {
             Some(s) => s,
             None => "unknown".to_string(),
         },
-        _ => match iso_prefix(t, 13) {
+        _ => match iso_prefix(local, 13) {
             Some(s) => format!("{}:00", s),
             None => "unknown".to_string(),
         },
@@ -266,8 +349,17 @@ pub fn aggregate(
     let mut map: IndexMap<String, GroupRow> = IndexMap::new();
     let n = events.len();
     let ts = timestamps_ms.filter(|t| t.len() == n);
+    let tz = bucket_tz();
+    let cutoff = future_cutoff();
 
     for (i, e) in events.iter().enumerate() {
+        let t = match ts {
+            Some(t) => t[i],
+            None => e.timestamp.js_ms(),
+        };
+        if t.is_finite() && t > cutoff {
+            continue;
+        }
         // priceCostParts once per event (totals + group row)
         let parts = parts_for(e);
         let info = event_info(e);
@@ -275,7 +367,10 @@ pub fn aggregate(
         if group_by == GroupBy::Model && has_unresolved_model(e, all_time_model_aliases) {
             continue;
         }
-        let key = group_key(e, group_by, ts.map(|t| t[i]), all_time_model_aliases);
+        let key = group_key(e, group_by, Some(t), all_time_model_aliases, &tz);
+        if matches!(group_by, GroupBy::Day | GroupBy::Hour) && key == "unknown" {
+            continue; // unparsable time: totals only, never a bogus bucket
+        }
         let row = map.entry(key.clone()).or_insert_with(|| new_row(&key));
         add_with_parts(&mut row.totals, e, &parts, &info);
     }
@@ -434,7 +529,7 @@ pub fn precompute_dashboard_periods_generic(
     let n = events.len();
     let use_ts = timestamps_ms.len() == n;
     // day/hour keys are identical for every event inside the same UTC hour.
-    let mut hour_cache: (i64, String, String) = (i64::MIN, String::new(), String::new());
+    let mut bk = BucketKeys::new(&bucket_tz());
 
     for (i, e) in events.iter().enumerate() {
         let t = if use_ts { timestamps_ms[i] } else { e.timestamp.js_ms() };
@@ -446,16 +541,8 @@ pub fn precompute_dashboard_periods_generic(
         let agent_key = e.agent.as_str();
         let model_key = model_group_key(e, false);
         let all_time_model_key = model_group_key(e, true);
-        let hb = (t / 3_600_000.0).floor() as i64;
-        if hour_cache.0 != hb {
-            hour_cache = (
-                hb,
-                iso_prefix(t, 10).unwrap_or_default(),
-                format!("{}:00", iso_prefix(t, 13).unwrap_or_default()),
-            );
-        }
-        let day_key = hour_cache.1.as_str();
-        let hour_key = hour_cache.2.as_str();
+        let real_time = has_real_time(t);
+        let (day_key, hour_key) = if real_time { bk.keys(t) } else { ("", "") };
         let unresolved = has_unresolved_model(e, false);
         let unresolved_all = has_unresolved_model(e, true);
 
@@ -482,9 +569,11 @@ pub fn precompute_dashboard_periods_generic(
                     &info,
                 );
             }
-            bump(&mut a.day, day_key, e, &parts, &info);
+            if real_time {
+                bump(&mut a.day, day_key, e, &parts, &info);
+            }
             // Hour series only needed for today/24h charts
-            if pk == DashPeriodKey::Today || pk == DashPeriodKey::H24 {
+            if real_time && (pk == DashPeriodKey::Today || pk == DashPeriodKey::H24) {
                 bump(&mut a.hour, hour_key, e, &parts, &info);
             }
             a.rpm_events.push(i);
@@ -666,7 +755,7 @@ pub fn precompute_dashboard_periods(
     let mut accs: Vec<FastAcc> = keys.iter().map(|_| FastAcc::new()).collect();
     let starts: Vec<Option<f64>> = keys.iter().map(|k| bounds.get(k).copied().flatten()).collect();
     let mut memo: HashMap<(AgentId, Option<&str>), ModelMemo> = HashMap::new();
-    let mut hour_cache: (i64, String, String) = (i64::MIN, String::new(), String::new());
+    let mut bk = BucketKeys::new(&bucket_tz());
     for (i, e) in events.iter().enumerate() {
         let t = timestamps_ms[i];
         if !t.is_finite() || t > now + 5_000.0 {
@@ -685,22 +774,17 @@ pub fn precompute_dashboard_periods(
                 unresolved_all: has_unresolved_model(e, true),
             }
         });
-        let parts = price_cost_parts_with_rate(
+        let parts = price_cost_parts_with_rate_1h(
             &mm.rate,
             or_zero(e.input_tokens),
             or_zero(e.output_tokens),
             or_zero(e.cache_read_tokens),
             or_zero(e.cache_write_tokens),
+            or_zero(e.cache_write_1h_tokens),
             e.estimated_cost,
         );
-        let hb = (t / 3_600_000.0).floor() as i64;
-        if hour_cache.0 != hb {
-            hour_cache = (
-                hb,
-                iso_prefix(t, 10).unwrap_or_default(),
-                format!("{}:00", iso_prefix(t, 13).unwrap_or_default()),
-            );
-        }
+        let real_time = has_real_time(t);
+        let (day_key, hour_key) = if real_time { bk.keys(t) } else { ("", "") };
         let minute = (t / 60_000.0).floor() as i64;
         let reqs = event_request_count(e);
         let live = e.estimated != Some(true);
@@ -720,9 +804,11 @@ pub fn precompute_dashboard_periods(
             if !unres {
                 bump_slot(&mut a.model, mkey, e, &parts, &mm.info, rpm);
             }
-            bump_slot(&mut a.day, hour_cache.1.as_str(), e, &parts, &mm.info, rpm);
-            if *pk == DashPeriodKey::Today || *pk == DashPeriodKey::H24 {
-                bump_slot(&mut a.hour, hour_cache.2.as_str(), e, &parts, &mm.info, rpm);
+            if real_time {
+                bump_slot(&mut a.day, day_key, e, &parts, &mm.info, rpm);
+            }
+            if real_time && (*pk == DashPeriodKey::Today || *pk == DashPeriodKey::H24) {
+                bump_slot(&mut a.hour, hour_key, e, &parts, &mm.info, rpm);
             }
             a.requests += reqs;
             if a.last_minute != minute {
@@ -853,8 +939,12 @@ where
     let mut per_minute: HashMap<i64, f64> = HashMap::new();
     // Live requests only: the peak ignores aggregated rollups.
     let mut live_per_minute: HashMap<i64, f64> = HashMap::new();
+    let cutoff = future_cutoff();
 
     for (e, t) in rows {
+        if t.is_finite() && t > cutoff {
+            continue;
+        }
         let reqs = event_request_count(e);
         requests += reqs;
         if !t.is_finite() {
@@ -945,8 +1035,13 @@ where
 {
     // key -> (minute bucket -> requests in that minute); peak resolved at the end.
     let mut acc: HashMap<String, HashMap<i64, f64>> = HashMap::new();
+    let tz = bucket_tz();
+    let cutoff = future_cutoff();
 
     for (e, t) in rows {
+        if t.is_finite() && t > cutoff {
+            continue;
+        }
         // Aggregated rollups have no trustworthy minute — always excluded.
         if e.estimated == Some(true) {
             continue;
@@ -957,7 +1052,7 @@ where
         if scope == RpmScope::Live && is_empty_probe(e) {
             continue;
         }
-        let key = group_key(e, by, Some(t), all_time_model_aliases);
+        let key = group_key(e, by, Some(t), all_time_model_aliases, &tz);
         let minute = (t / 60_000.0).floor() as i64;
         *acc.entry(key).or_default().entry(minute).or_insert(0.0) += event_request_count(e);
     }
@@ -1114,21 +1209,28 @@ pub fn cost_report(events: &[UsageEvent], since: Option<&str>, until: Option<&st
 
     // Build both breakdowns together (one pricing pass per event). Note that
     // costReport prices the RAW event model, not the agent-normalized one.
+    let cutoff = future_cutoff();
     for event in events {
-        let parts = price_cost_parts(
+        // Same future-event rule as aggregate()/precompute (clock skew, bad zones).
+        let t = event.timestamp.js_ms();
+        if t.is_finite() && t > cutoff {
+            continue;
+        }
+        let parts = price_cost_parts_1h(
             event.model.as_deref(),
             or_zero(event.input_tokens),
             or_zero(event.output_tokens),
             or_zero(event.cache_read_tokens),
             or_zero(event.cache_write_tokens),
+            or_zero(event.cache_write_1h_tokens),
             event.estimated_cost,
         );
         let info = event_info(event);
         add_with_parts(&mut totals, event, &parts, &info);
-        let ak = group_key(event, GroupBy::Agent, None, false);
+        let ak = group_key(event, GroupBy::Agent, None, false, "UTC");
         let agent_row = agents.entry(ak.clone()).or_insert_with(|| new_row(&ak));
         add_with_parts(&mut agent_row.totals, event, &parts, &info);
-        let mk = group_key(event, GroupBy::Model, None, false);
+        let mk = group_key(event, GroupBy::Model, None, false, "UTC");
         let model_row = models.entry(mk.clone()).or_insert_with(|| new_row(&mk));
         add_with_parts(&mut model_row.totals, event, &parts, &info);
     }
@@ -1175,6 +1277,41 @@ mod tests {
     use super::*;
     use crate::types::PricingStatus;
     use crate::util::js_date_parse;
+
+    #[test]
+    fn day_and_hour_keys_follow_the_time_zone() {
+        let e = UsageEvent { timestamp: "2026-11-27T20:00:00.000Z".into(), ..Default::default() };
+        assert_eq!(group_key(&e, GroupBy::Day, None, false, "Asia/Ho_Chi_Minh"), "2026-11-28");
+        assert_eq!(group_key(&e, GroupBy::Hour, None, false, "Asia/Ho_Chi_Minh"), "2026-11-28T03:00");
+        assert_eq!(group_key(&e, GroupBy::Hour, None, false, "Asia/Kolkata"), "2026-11-28T01:00");
+        assert_eq!(group_key(&e, GroupBy::Day, None, false, "UTC"), "2026-11-27");
+        let bad = UsageEvent { timestamp: "garbage".into(), ..Default::default() };
+        assert_eq!(group_key(&bad, GroupBy::Day, Some(0.0), false, "UTC"), "unknown");
+    }
+
+    #[test]
+    fn precompute_matches_aggregate_with_future_event() {
+        let now = now_ms();
+        let mk = |id: &str, t: f64| UsageEvent {
+            id: id.into(),
+            timestamp: to_iso_string(t).unwrap().into(),
+            input_tokens: 10.0,
+            total_tokens: 10.0,
+            estimated_cost: Some(0.1),
+            ..Default::default()
+        };
+        let events = vec![mk("a", now - 60_000.0), mk("f", now + 3_600_000.0)];
+        let ts: Vec<f64> = events.iter().map(|e| e.timestamp.js_ms()).collect();
+        let mut bounds = HashMap::new();
+        for k in DashPeriodKey::ALL {
+            bounds.insert(k, None);
+        }
+        let pre = precompute_dashboard_periods(&events, &ts, &bounds, now);
+        let slow = aggregate(&events, GroupBy::Agent, SortBy::Cost, None, None, Some(&ts), false);
+        let fast = &pre[&DashPeriodKey::All].by_group.agent.totals;
+        assert_eq!(fast.event_count, slow.totals.event_count);
+        assert_eq!(slow.totals.event_count, 1.0);
+    }
 
     fn sample() -> Vec<UsageEvent> {
         vec![

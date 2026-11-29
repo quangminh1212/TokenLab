@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Cross-site and DNS-rebinding guard on every request while bound to loopback: `Host` must be `127.0.0.1`, `localhost` or `[::1]` on the server port (`403 FORBIDDEN_HOST`); `/api/*` and non-GET/HEAD requests with a foreign `Origin` or a cross-site `Sec-Fetch-Site` get `403 FORBIDDEN_ORIGIN`.
+- `docs/SECURITY.md` rewritten: threat model, loopback-only binding, token storage, and private reporting through GitHub security advisories (the old `@xlab.dev` addresses are gone from SECURITY and the code of conduct). An issue-template contact link points to the advisory form.
+- Maintainer mirror-sync scripts now run only with `TOKENLAB_MIRROR_SCRIPTS=1`; `scripts/`, `mcps/` and `terminals/` are private, untracked paths.
+- Internal errors return an opaque id instead of the raw error text.
+
+### Added
+- Windows: new `tokenlab ensure [--login] [--port N]` command: idempotent and silent, starts a hidden supervised `serve` only if `/api/health` does not answer, never double-spawns (named mutex), honours `stop.flag`, and restarts a hung server only after 3 failed checks over at least 2 minutes. Decisions go to `autostart.txt`.
+- Windows: `autostart on` installs an HKCU Run value (`XLabToken`, now `tokenlab ensure --login`, no wscript) plus a per-user Scheduled Task `TokenLabEnsure` (logon + every minute, hidden, no admin) so the server comes back after a crash, hang or kill. `autostart off` removes both, stops the server and retires the legacy `autostart.vbs` supervisor; `autostart status` reports both. Quit permanently with the tray Quit; uninstall with `tokenlab autostart off`.
+- Exit breadcrumbs in `server.txt` (`exit-reason: ...` for console ctrl events, logoff/shutdown and shutdown signals) and an hourly private-bytes / working-set / handle-count line.
+- README sections (English and Vietnamese) on the `tokenlab mcp` server and on the security model.
+- Windows: `tokenlab setup` installs a stable copy of the exe to `%LOCALAPPDATA%\Programs\tokenlab` when run from a cargo `target` directory; `serve --supervised`; the supervised app runs in a kill-on-close job object.
+
+### Fixed
+- Release hygiene: CI installs the web UI with `npm ci` against the tracked `web/package-lock.json`, verifies the UI image assets are tracked, and builds and tests with `--locked`; `.gitignore` no longer hides `web/public` images and agent icons. `run.sh` and `run.bat` build the UI when `web/dist` is missing and propagate failures.
+- Full backup downloads use the same compact hour/day usage rollups as Gist instead of serializing the whole raw scan cache.
+- Autostart launcher is written as UTF-16 so non-ASCII install paths work; the app runs inside a job object so child processes exit with it.
+- Supervisor log rotation and heartbeat semantics reworked (heartbeat starts after the port bind, 600 s missing-heartbeat grace); uninstall no longer writes `stop.flag`.
+- Pricing, agent parser and backup/Gist sync corrections (see git history for per-agent detail).
+
+### Changed
+- Tray Quit from the default-port server writes `stop.flag`; ad-hoc `serve --port N` instances never touch it, Ctrl+C / SIGTERM / shutdown no longer do, a flag older than the process is ignored, and a hand-started `serve` clears a stale flag.
+- Tray hardening: dedicated menu ids, Quit only from a real menu selection, external `WM_CLOSE` ignored, the tray window is recreated (max 3 per hour) if its loop dies, and the false "auto-restart on tray crash" log line is gone.
+- The old VBScript supervisor (which could kill a healthy server after resume on a single stale heartbeat) is replaced by `ensure`.
+- Documentation: CONTRIBUTING, `rust/README.md` and the docs index now describe the Rust and Astro workspace (Node 22 for the UI build) instead of the old Node CLI; `docs/CHANGELOG.md` points to this single root changelog; stale "TypeScript" and "XLab Token" references removed or marked as historical.
+- CI: the version check accepts either `env!("CARGO_PKG_VERSION")` or a literal equal to `rust/Cargo.toml`.
+- `rust/Cargo.toml` gains `repository` and `homepage`; the license holder is now "TokenLab contributors".
+
 ## [1.0.8] — 2026-11-24
 
 ### Fixed

@@ -131,7 +131,7 @@ fn resolve_icon_bytes() -> Vec<u8> {
 #[cfg(windows)]
 mod win {
     use super::*;
-    use crate::util::open_browser;
+    use crate::process_guard::open_url_detached as open_browser;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -139,12 +139,14 @@ mod win {
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
-    const WM_COMMAND: u32 = 0x0111;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_TRAYICON: u32 = 0x8000 + 1;
-    const ID_OPEN: usize = 1;
-    const ID_QUIT: usize = 2;
+    /// Dedicated menu ids (distinct from small control ids other code might post).
+    const ID_OPEN: i32 = 0x7401;
+    const ID_QUIT: i32 = 0x7402;
     const NIM_ADD: u32 = 0;
     const NIM_DELETE: u32 = 2;
     const NIF_MESSAGE: u32 = 1;
@@ -155,6 +157,8 @@ mod win {
     const MF_STRING: u32 = 0;
     const MF_SEPARATOR: u32 = 0x800;
     const TPM_RIGHTBUTTON: u32 = 0x2;
+    const TPM_NONOTIFY: u32 = 0x80;
+    const TPM_RETURNCMD: u32 = 0x100;
     const TPM_BOTTOMALIGN: u32 = 0x20;
     const SM_CXSMICON: i32 = 49;
     const IDI_APPLICATION: usize = 32512;
@@ -365,21 +369,32 @@ mod win {
         }
     }
 
-    unsafe fn show_menu(hwnd: usize) {
+    /// Quit is honoured only from a genuine menu selection (see `show_menu`).
+    unsafe fn do_quit(sh: &Shared, hwnd: usize) {
+        log("Tray quit (menu selection)");
+        delete_icon(sh);
+        sh.stopped.store(true, Ordering::SeqCst);
+        (sh.on_quit)();
+        DestroyWindow(hwnd);
+    }
+
+    unsafe fn show_menu(sh: &Shared, hwnd: usize) {
         let menu = CreatePopupMenu();
         if menu == 0 {
             return;
         }
-        AppendMenuW(menu, MF_STRING, ID_OPEN, wide("Open Dashboard").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_OPEN as usize, wide("Open Dashboard").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, ID_QUIT, wide("Quit").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_QUIT as usize, wide("Quit").as_ptr());
         let mut pt = Point { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         // Required so the menu dismisses when the user clicks elsewhere.
         SetForegroundWindow(hwnd);
-        TrackPopupMenu(
+        // TPM_RETURNCMD: the chosen id is returned here instead of being posted
+        // as WM_COMMAND, so no outside WM_COMMAND(2) can ever trigger Quit.
+        let cmd = TrackPopupMenu(
             menu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
             pt.x,
             pt.y,
             0,
@@ -388,6 +403,11 @@ mod win {
         );
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
+        match cmd {
+            ID_OPEN => open_browser(&sh.url),
+            ID_QUIT => do_quit(sh, hwnd),
+            _ => {}
+        }
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize {
@@ -399,27 +419,28 @@ mod win {
             WM_TRAYICON => {
                 match (lp as u32) & 0xFFFF {
                     WM_LBUTTONUP => open_browser(&sh.url),
-                    WM_RBUTTONUP => show_menu(hwnd),
+                    WM_RBUTTONUP => show_menu(&sh, hwnd),
                     _ => {}
                 }
                 0
             }
-            WM_COMMAND => {
-                match wp & 0xFFFF {
-                    ID_OPEN => open_browser(&sh.url),
-                    ID_QUIT => {
-                        log("Tray quit");
-                        delete_icon(&sh);
-                        sh.stopped.store(true, Ordering::SeqCst);
-                        (sh.on_quit)();
-                        DestroyWindow(hwnd);
-                    }
-                    _ => {}
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wp != 0 {
+                    let note = "exit-reason: session-end (logoff/shutdown)";
+                    log(note);
+                    crate::util::server_log(note);
                 }
                 0
             }
             WM_CLOSE => {
-                DestroyWindow(hwnd);
+                // Only our own stop path (stopped=true) may close the window; a
+                // WM_CLOSE from another process (taskbar tools, cleaners) is ignored.
+                if sh.stopped.load(Ordering::SeqCst) {
+                    DestroyWindow(hwnd);
+                } else {
+                    log("Ignored external WM_CLOSE");
+                }
                 0
             }
             WM_DESTROY => {
@@ -439,7 +460,13 @@ mod win {
         }
     }
 
-    fn run_thread(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<bool>) {
+    /// One window + message-loop lifetime. Returns when the loop ends.
+    fn run_thread(sh: Arc<Shared>, ready: Option<std::sync::mpsc::Sender<bool>>) {
+        let signal = |ok: bool| {
+            if let Some(r) = &ready {
+                let _ = r.send(ok);
+            }
+        };
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
             let class = wide("TokenLabTrayWindow");
@@ -479,7 +506,7 @@ mod win {
             );
             if hwnd == 0 {
                 log_error("CreateWindowExW failed for tray window");
-                let _ = ready.send(false);
+                signal(false);
                 return;
             }
             sh.hwnd.store(hwnd, Ordering::SeqCst);
@@ -490,7 +517,7 @@ mod win {
             } else {
                 log("tray-visible");
             }
-            let _ = ready.send(true);
+            signal(true);
 
             let mut msg: Msg = std::mem::zeroed();
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -501,6 +528,37 @@ mod win {
                 DestroyIcon(hicon);
             }
             sh.hwnd.store(0, Ordering::SeqCst);
+        }
+        log("Tray message loop exited");
+    }
+
+    /// Max tray window restarts per hour after an unexpected loop exit.
+    const MAX_RESPAWNS_PER_HOUR: usize = 3;
+    const RESPAWN_BACKOFF_SECS: [u64; 3] = [2, 10, 30];
+
+    /// Run the tray window; if its loop dies without us asking, recreate it (at
+    /// most [`MAX_RESPAWNS_PER_HOUR`] times per hour, with backoff).
+    fn thread_main(sh: Arc<Shared>, ready: std::sync::mpsc::Sender<bool>) {
+        let mut ready = Some(ready);
+        let mut respawns: Vec<std::time::Instant> = Vec::new();
+        loop {
+            run_thread(sh.clone(), ready.take());
+            if sh.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            log_error("Tray window loop ended unexpectedly");
+            respawns.retain(|t| t.elapsed() < std::time::Duration::from_secs(3600));
+            if respawns.len() >= MAX_RESPAWNS_PER_HOUR {
+                log_error("Tray respawn limit reached; continuing without tray icon");
+                break;
+            }
+            let wait = RESPAWN_BACKOFF_SECS[respawns.len().min(RESPAWN_BACKOFF_SECS.len() - 1)];
+            respawns.push(std::time::Instant::now());
+            log(&format!("Respawning tray in {wait}s"));
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+            if sh.stopped.load(Ordering::SeqCst) {
+                break;
+            }
         }
         log("Tray thread exited");
     }
@@ -524,7 +582,7 @@ mod win {
         let spawned = std::thread::Builder::new()
             .name("tokenlab-tray".into())
             .stack_size(256 * 1024)
-            .spawn(move || run_thread(th, tx));
+            .spawn(move || thread_main(th, tx));
         if let Err(e) = spawned {
             log_error(&format!("Failed to spawn tray thread: {e}"));
             return None;

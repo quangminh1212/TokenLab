@@ -6,7 +6,7 @@
 
 use crate::autostart::{
     clear_stop_sentinel, enable_autostart, get_autostart_status, install_desktop_shortcut,
-    launch_supervisor_now, resolve_serve_invocation, LaunchSupervisorOptions,
+    resolve_serve_invocation, start_server_now,
 };
 use crate::util::{env_nonempty, open_browser};
 use serde::Serialize;
@@ -210,36 +210,22 @@ pub async fn run_setup(opts: SetupOptions) -> SetupResult {
         } else {
             // Allow a fresh start even if user previously Quit (stop.flag present).
             clear_stop_sentinel().await;
-            // Windows: start the same supervised VBS used at login so serve + tray
-            // stay alive and auto-restart. Plain detached serve often dies with no tray.
+            // Windows: reuse `ensure` (the login/scheduled-task entry point) so a single
+            // supervised serve + tray is started, never a duplicate.
             if cfg!(windows) && custom_endpoint {
                 parts.push("custom host/port: running unsupervised (no auto-restart)".to_string());
                 start_serve_detached(open, &host, port);
                 server_running = wait_for_server(&host, port, 15_000).await;
             } else if cfg!(windows) {
-                let mut sup = launch_supervisor_now(LaunchSupervisorOptions::default()).await;
+                let sup = start_server_now(port).await;
                 parts.push(if sup.ok {
                     sup.message.clone()
                 } else {
-                    format!("supervisor: {}", sup.message)
+                    format!("ensure: {}", sup.message)
                 });
-                // Supervisor may be stuck in a dual-instance crash loop - wait briefly,
-                // then force a single clean supervisor if health never comes up.
-                server_running = wait_for_server(&host, port, 12_000).await;
-                if !server_running {
-                    // Dual/zombie supervisors can loop forever without binding :3737
-                    sup = launch_supervisor_now(LaunchSupervisorOptions { force_restart: true })
-                        .await;
-                    parts.push(if sup.ok {
-                        "supervisor force-restarted".to_string()
-                    } else {
-                        format!("supervisor force-restart failed: {}", sup.message)
-                    });
-                    if !sup.ok {
-                        start_serve_detached(open, &host, port);
-                    }
-                    server_running = wait_for_server(&host, port, 15_000).await;
-                }
+                // Boot can take up to ~60s; wedged servers are handled by the
+                // periodic ensure task, so never kill a booting server here.
+                server_running = wait_for_server(&host, port, 70_000).await;
             } else {
                 start_serve_detached(open, &host, port);
                 server_running = wait_for_server(&host, port, 10_000).await;

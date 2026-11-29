@@ -1,13 +1,12 @@
 # TokenLab (Rust + Astro)
 
-Native port of TokenLab. The Rust crate in this directory replaces the Node.js
-CLI/server (`src/`, kept in the repo as the behavioral reference); the dashboard UI is the
-Astro site in `../web`. Data files and caches under `%LOCALAPPDATA%\tokenlab` are
-shared with the TypeScript build, so both can be used on the same machine.
+The TokenLab backend: a single Rust binary (CLI, scanner and local HTTP server).
+The dashboard UI is the Astro site in `../web`, embedded into the binary.
+Data files and caches live under `%LOCALAPPDATA%\tokenlab` (see the top-level README).
 
 ## Build
 
-Requirements: Rust (stable), and Node.js 20+ with npm for the UI build.
+Requirements: Rust (stable), and Node.js 22 with npm for the UI build.
 
 ```powershell
 cd rust
@@ -22,7 +21,7 @@ be built first. `rust/build.rs` does this automatically for **release** builds:
    `web/src`, `web/public` and the npm/Astro config;
 2. otherwise runs `npm ci` (only if `web/node_modules` is missing) and `npm run build` in `web/`.
 
-Debug builds, `cargo check` and `cargo test` never invoke Node.
+Debug builds, `cargo check` and `cargo test` never invoke Node.js.
 
 Manual equivalent (CI or when you prefer explicit steps):
 
@@ -47,14 +46,13 @@ rust\target\release\tokenlab.exe serve            # http://127.0.0.1:3737
 rust\target\release\tokenlab.exe --help
 ```
 
-Same commands and flags as the Node CLI: `serve`, `setup`, `autostart`, `stats`,
+Commands: `serve`, `setup`, `autostart`, `stats`,
 `cost`, `scan`, `doctors`, `backup upload|download|status`, `--version`, `--help`.
 `--open` is required to open the browser (`setup` does not open it otherwise;
 `TOKENLAB_OPEN=1` works for `serve`). `serve` also honors `TOKENLAB_HOST`,
 `TOKENLAB_PORT`, `TOKENLAB_NO_UI=1` and `TOKENLAB_NO_TRAY=1`.
 
-Autostart / Desktop shortcut now launch `tokenlab.exe serve` directly (no Node
-needed). Running `tokenlab.exe setup` from a release build registers that
+Autostart / Desktop shortcut launch `tokenlab.exe serve` directly. Running `tokenlab.exe setup` from a release build registers that
 executable path, so keep the binary at a stable location (e.g. copy it to
 `%LOCALAPPDATA%\Programs\tokenlab\`) before enabling autostart.
 
@@ -65,8 +63,3 @@ cd web;  npm run dev          # Astro dev server (UI only)
 cd rust; cargo run -- serve   # API server; serves the embedded web/dist if present
 cargo test
 ```
-
-Notes:
-
-- `cli-wrapper.cjs` (the Node ESM shim) has no equivalent: the native binary is the entry point.
-- `tokenlab doctors --json` reports `"node": "rust"` since there is no Node runtime.

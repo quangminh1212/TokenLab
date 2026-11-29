@@ -36,7 +36,7 @@ use std::sync::Arc;
 /// Bump when the on-disk layout changes.
 pub const INDEX_FORMAT: u32 = 1;
 /// Bump whenever any hooked parser changes what it emits for a given file.
-pub const PARSER_VERSION: u32 = 1;
+pub const PARSER_VERSION: u32 = 3;
 /// Files modified this recently are never recorded (mtime granularity race).
 const RACY_MS: f64 = 3_000.0;
 /// Slack around the produce window when detecting wall-clock timestamps.
@@ -135,6 +135,9 @@ impl Digest {
         h.f64(e.output_tokens);
         h.f64(e.cache_read_tokens);
         h.f64(e.cache_write_tokens);
+        if e.cache_write_1h_tokens != 0.0 {
+            h.f64(e.cache_write_1h_tokens);
+        }
         h.f64(e.total_tokens);
         h.opt_f64(e.estimated_cost);
         h.str(&e.currency);
@@ -386,6 +389,7 @@ fn save_file(path: &str, file: &IndexFile) -> bool {
         let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         serde_json::to_writer(&mut w, file).map_err(std::io::Error::other)?;
         w.flush()?;
+        w.get_ref().sync_all()?;
         drop(w);
         std::fs::rename(&tmp, path)
     })()

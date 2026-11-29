@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::agents::shared::env::{path_env, unique};
 use crate::agents::shared::generic_jsonl::{parse_generic_jsonl, GenericJsonlOptions};
-use crate::agents::shared::usage_fields::{extract_model, extract_timestamp, extract_token_buckets};
+use crate::agents::shared::usage_fields::{extract_model, extract_timestamp_or, extract_token_buckets, file_mtime_iso, TokenBuckets};
 use crate::agents::{parse_fn, AgentModule};
 use crate::pricing::apply_pricing;
 use crate::types::{AgentId, UsageEvent};
@@ -120,10 +120,7 @@ fn cell_string(c: &Cell) -> Option<String> {
 }
 
 fn parse_devin_sqlite_blocking(db_path: &str, events: &mut Vec<UsageEvent>) -> rusqlite::Result<()> {
-    let conn = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = super::shared::open_readonly(db_path)?;
 
     let mut session_models: HashMap<String, Option<String>> = HashMap::new();
     // schema variance: ignore failures
@@ -180,7 +177,7 @@ fn parse_devin_sqlite_blocking(db_path: &str, events: &mut Vec<UsageEvent>) -> r
             Err(_) => continue,
         };
 
-        let buckets = match extract_token_buckets(Some(&msg)) {
+        let buckets = match extract_token_buckets(Some(&msg)).map(TokenBuckets::net) {
             Some(b) => b,
             None => continue,
         };
@@ -231,12 +228,13 @@ fn parse_devin_sqlite_blocking(db_path: &str, events: &mut Vec<UsageEvent>) -> r
             Cell::Real(f) => serde_json::Number::from_f64(*f).map(Value::Number),
             _ => None,
         };
-        let mut ts = extract_timestamp(&[
+        let db_mtime = file_mtime_iso(db_path);
+        let mut ts = extract_timestamp_or(&[
             Some(&msg),
             metadata,
             created_fallback_val.as_ref(),
             created_at_val.as_ref(),
-        ]);
+        ], db_mtime.as_deref());
         if ts.is_empty() {
             ts = match created_fallback {
                 Some(s) if !s.is_empty() => s,

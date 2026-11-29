@@ -9,7 +9,7 @@ const ICONS = {
 
 function applyTheme(mode) {
   document.documentElement.classList.toggle('dark', mode === 'dark');
-  localStorage.setItem('tokenlab-theme', mode);
+  try { localStorage.setItem('tokenlab-theme', mode); } catch {}
   const btn = $('themeBtn');
   btn.innerHTML = mode === 'dark' ? ICONS.sun : ICONS.moon;
   btn.title = mode === 'dark' ? 'Light mode' : 'Dark mode';
@@ -17,7 +17,7 @@ function applyTheme(mode) {
   const icon = mode === 'dark' ? ICONS.sun : ICONS.moon;
   $('settingsThemeBtn').innerHTML = icon + '<span>' + label + '</span>';
 }
-applyTheme(localStorage.getItem('tokenlab-theme') === 'dark' ? 'dark' : 'light');
+applyTheme((() => { try { return localStorage.getItem('tokenlab-theme'); } catch { return null; } })() === 'dark' ? 'dark' : 'light');
 $('themeBtn').onclick = () => {
   applyTheme(document.documentElement.classList.contains('dark') ? 'light' : 'dark');
 };
@@ -142,6 +142,14 @@ async function loadHealth() {
   }
 }
 
+/** Server errors are `{error:{code,message}}`; tolerate a plain string too. */
+function apiErrorMessage(j, status) {
+  const e = j && j.error;
+  if (e && typeof e === 'object' && e.message) return String(e.message);
+  if (typeof e === 'string' && e) return e;
+  return 'HTTP ' + status;
+}
+
 function showGistLink(url, lastAt) {
   const row = $('gistLinkRow');
   const a = $('gistLink');
@@ -149,6 +157,9 @@ function showGistLink(url, lastAt) {
   if (!row || !a) return;
   if (url) {
     row.hidden = false;
+    let safe = false;
+    try { safe = new URL(url).protocol === 'https:'; } catch { /* not a URL */ }
+    if (!safe) { row.hidden = true; return; }
     a.href = url;
     a.textContent = url;
     meta.textContent = lastAt ? ' \u00B7 ' + new Date(lastAt).toLocaleString() : '';
@@ -208,7 +219,11 @@ function readScanForm() {
   };
 }
 
+/** True while the scan form holds edits not yet saved. */
+let scanDirty = false;
+
 function applyScanForm(scan, health) {
+  scanDirty = false;
   const on = scan?.periodicEnabled !== false;
   if ($('scanPeriodicEnabled')) $('scanPeriodicEnabled').checked = on;
   fillNumberSelect(
@@ -269,23 +284,29 @@ function updateScanWordHint(health, values) {
   // the checkbox rendered from the HTML default (`checked`) even though the
   // saved config had scanning off, and this hint then disagreed with the
   // dropdown right next to it.
-  const on =
-    typeof h.scanPeriodicEnabled === 'boolean'
+  // While the user has unsaved edits (scanDirty) the form is authoritative:
+  // the periodic health refresh must neither flip the switch back nor word
+  // the hint differently from the dropdowns.
+  const on = scanDirty && toggle
+    ? toggle.checked
+    : typeof h.scanPeriodicEnabled === 'boolean'
       ? h.scanPeriodicEnabled
       : toggle
         ? toggle.checked
         : true;
-  if (toggle && typeof h.scanPeriodicEnabled === 'boolean') toggle.checked = on;
+  if (toggle && !scanDirty && typeof h.scanPeriodicEnabled === 'boolean') toggle.checked = on;
   const readMins = Number($('scanIntervalSelect')?.value);
   const readFull = Number($('scanFullIntervalSelect')?.value);
-  const mins =
-    positive(h.scanIntervalMinutes) ??
-    positive(values?.intervalMinutes) ??
-    positive(readMins);
-  const full =
-    positive(h.scanFullIntervalMinutes) ??
-    positive(values?.fullIntervalMinutes) ??
-    positive(readFull);
+  const mins = scanDirty
+    ? positive(readMins) ?? positive(values?.intervalMinutes)
+    : positive(h.scanIntervalMinutes) ??
+      positive(values?.intervalMinutes) ??
+      positive(readMins);
+  const full = scanDirty
+    ? positive(readFull) ?? positive(values?.fullIntervalMinutes)
+    : positive(h.scanFullIntervalMinutes) ??
+      positive(values?.fullIntervalMinutes) ??
+      positive(readFull);
   const hint = $('scanIntervalHint');
   if (hint) {
     if (!on) hint.textContent = 'Background scanning is off.';
@@ -303,12 +324,23 @@ function updateScanWordHint(health, values) {
   }
 }
 
+let configLoaded = false;
+let configRetryTimer = 0;
+let configRetryCount = 0;
+
 async function loadConfigUi() {
+  if (configRetryTimer) { clearTimeout(configRetryTimer); configRetryTimer = 0; }
   try {
     // Health first: it calls updateScanWordHint(), which must not run after
     // applyScanForm() and overwrite the freshly-applied saved cadence.
     await loadHealth();
-    const c = await fetch('/api/config').then((r) => r.json());
+    const cr = await fetch('/api/config', typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(10000) } : {});
+    const c = await cr.json();
+    if (!cr.ok || c.error) throw new Error(apiErrorMessage(c, cr.status));
+    configLoaded = true;
+    configRetryCount = 0;
+    if ($('prefsStatus') && /retrying/i.test($('prefsStatus').textContent || '')) $('prefsStatus').textContent = '';
+    if ($('savePrefs')) $('savePrefs').disabled = false;
     const pathEl = $('configPath');
     pathEl.textContent = c.configPath || '\u2014';
     pathEl.title = c.configPath || '';
@@ -330,7 +362,14 @@ async function loadConfigUi() {
     }
     showGistLink(c.backup?.gistUrl, c.backup?.lastBackupAt);
   } catch {
+    configLoaded = false;
+    if ($('savePrefs')) $('savePrefs').disabled = true;
     $('configPath').textContent = '(unavailable)';
+    // Server may still be booting: retry with backoff (3s .. 15s) until it answers.
+    configRetryCount += 1;
+    const delay = Math.min(15000, 3000 * configRetryCount);
+    if ($('prefsStatus')) $('prefsStatus').textContent = "Couldn't load settings. Retrying\u2026";
+    configRetryTimer = setTimeout(() => { configRetryTimer = 0; void loadConfigUi(); }, delay);
   }
 }
 
@@ -346,30 +385,29 @@ async function downloadBackup(scope) {
         btn.textContent = 'Exporting\u2026';
       }
     }
-    const res = await fetch('/api/backup' + q);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const backup = await res.json();
-    if (backup.error) throw new Error(backup.error.message || 'Export failed');
-    const blob = new Blob([JSON.stringify(backup)], { type: 'application/json' });
+    const res = await fetch('/api/backup' + q, typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(300000) } : {});
+    if (!res.ok) {
+      let msg = 'HTTP ' + res.status;
+      try { const j = await res.json(); if (j && j.error) msg = j.error.message || String(j.error); } catch { /* non-JSON */ }
+      throw new Error(msg);
+    }
+    // Stream straight into a Blob: no parse/stringify round trip of a huge payload.
+    const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     const day = new Date().toISOString().slice(0, 10);
-    const tag = backup.scope || (scope === 'settings' ? 'settings' : 'full');
-    const events = backup.meta?.eventCount || backup.events?.length || 0;
+    const tag = scope === 'settings' ? 'settings' : 'full';
     a.href = url;
     // Unified filename family for all backup features
     a.download = `tokenlab-${tag}-${day}.json`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    // Revoking immediately can abort large downloads in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
     const st = $('backupRestoreStatus');
     if (st) {
-      const bits = [
-        `scope ${tag}`,
-        events ? `${events} events` : null,
-        backup.meta?.modelCount != null ? `${backup.meta.modelCount} models` : null,
-        backup.config?.timezone ? `tz ${backup.config.timezone}` : null,
-      ].filter(Boolean);
-      st.textContent = 'Exported \u00B7 ' + bits.join(' \u00B7 ');
+      st.textContent = `Exported \u00B7 scope ${tag} \u00B7 ${(blob.size / 1048576).toFixed(1)} MB`;
       setTimeout(() => { st.textContent = ''; }, 3200);
     }
     if (scope === 'full') {
@@ -380,7 +418,10 @@ async function downloadBackup(scope) {
       }
     }
   } catch (e) {
-    alert(e instanceof Error ? e.message : 'Download failed');
+    const st = $('backupRestoreStatus');
+    const msg = e && (e.name === 'TimeoutError' || e.name === 'AbortError')
+      ? 'Export timed out' : (e instanceof Error ? e.message : 'Download failed');
+    if (st) st.textContent = msg; else alert(msg);
     const btn = $('backupDownloadFull');
     if (btn) {
       btn.disabled = false;
@@ -392,16 +433,28 @@ async function downloadBackup(scope) {
 $('backupDownloadFull').onclick = () => downloadBackup('full');
 $('backupDownloadSettings').onclick = () => downloadBackup('settings');
 
+let restoreBusy = false;
 $('backupRestoreBtn').onclick = () => $('backupRestoreFile').click();
 $('backupRestoreFile').onchange = async () => {
   const file = $('backupRestoreFile').files && $('backupRestoreFile').files[0];
   $('backupRestoreFile').value = '';
   if (!file) return;
   const st = $('backupRestoreStatus');
+  if (restoreBusy) { st.textContent = 'An import is already running'; return; }
+  if (!window.confirm(`Restore from "${file.name}"?\n\nThis overwrites your current custom rates, settings, events and mirrors with the contents of this file.`)) {
+    st.textContent = 'Import cancelled';
+    return;
+  }
+  restoreBusy = true;
+  $('backupRestoreBtn').disabled = true;
+  if ($('savePrefs')) $('savePrefs').disabled = true;
   st.textContent = 'Importing\u2026';
   try {
     const text = await file.text();
     const backup = JSON.parse(text);
+    if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
+      throw new Error('Not a TokenLab backup file');
+    }
     const res = await postJson('/api/backup/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -419,6 +472,10 @@ $('backupRestoreFile').onchange = async () => {
     setTimeout(() => { st.textContent = ''; }, 4000);
   } catch (e) {
     st.textContent = e instanceof Error ? e.message : 'Import failed';
+  } finally {
+    restoreBusy = false;
+    $('backupRestoreBtn').disabled = false;
+    if ($('savePrefs')) $('savePrefs').disabled = !configLoaded;
   }
 };
 
@@ -504,9 +561,14 @@ function readRateLimitForm() {
   const span = num('rateFlagSpanHours');
   const active = num('rateFlagActiveHours');
   const gapShare = num('rateFlagGapShare');
+  // null = emptied field, so the server can clear the override.
+  const raw = (id) => $(id) != null && String($(id).value).trim() === '';
   if (span !== undefined) flag.spanHours = span;
+  else if (raw('rateFlagSpanHours')) flag.spanHours = null;
   if (active !== undefined) flag.activeHours = active;
+  else if (raw('rateFlagActiveHours')) flag.activeHours = null;
   if (gapShare !== undefined) flag.automatedGapShare = gapShare;
+  else if (raw('rateFlagGapShare')) flag.automatedGapShare = null;
   return {
     windows: $('rateLimitWindows')?.value?.trim() ?? '',
     models: $('rateLimitModels')?.value?.trim() ?? '',
@@ -526,6 +588,10 @@ function applyRateLimitForm(rl) {
 
 $('savePrefs').onclick = async () => {
   const btn = $('savePrefs');
+  if (!configLoaded) {
+    $('prefsStatus').textContent = 'Settings not loaded. Reload the page.';
+    return;
+  }
   btn.disabled = true;
   $('prefsStatus').textContent = 'Saving\u2026';
   try {
@@ -540,8 +606,13 @@ $('savePrefs').onclick = async () => {
         scan: readScanForm(),
         rateLimit: readRateLimitForm(),
       }),
-    }).then((x) => x.json());
+    }).then(async (x) => {
+      const j = await x.json().catch(() => ({}));
+      if (!x.ok || j.error) throw new Error(apiErrorMessage(j, x.status));
+      return j;
+    });
     $('prefsStatus').textContent = 'Saved';
+    if (r.rateLimit) applyRateLimitForm(r.rateLimit);
     if (r.todayStartsAt) {
       $('todayStartsLabel').textContent = formatTodayStart(r.todayStartsAt, r.timezone || tz);
     }
@@ -559,8 +630,10 @@ $('savePrefs').onclick = async () => {
     // Re-read health so lastHealth stops reporting the pre-save cadence.
     void loadHealth();
     setTimeout(() => { $('prefsStatus').textContent = ''; }, 2200);
-  } catch {
-    $('prefsStatus').textContent = 'Couldn\'t save settings. Try again.';
+  } catch (e) {
+    // Keep the user's edits: reloading the form here would discard them and
+    // hide the reason. The status line carries the server's message.
+    $('prefsStatus').textContent = "Couldn't save settings" + (e && e.message ? ': ' + e.message : '') + '. Your edits are kept.';
   } finally {
     btn.disabled = false;
   }
@@ -570,6 +643,7 @@ $('savePrefs').onclick = async () => {
   const el = $(id);
   if (el) {
     el.onchange = () => {
+      scanDirty = true;
       // The user just picked this, so the DOM is authoritative here. Drop the
       // stale health/config cadence instead of passing it along: health-first
       // precedence would otherwise relabel the control back to the old value
@@ -623,6 +697,7 @@ $('rescanBtn').onclick = async () => {
   }
 };
 
+if ($("savePrefs")) $("savePrefs").disabled = true;
 loadConfigUi();
 setInterval(loadHealth, 10000);
 // Keep the "last background scan" relative label honest without a full reload.

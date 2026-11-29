@@ -44,13 +44,13 @@
 
     function applyTheme(mode) {
       document.documentElement.classList.toggle('dark', mode === 'dark');
-      localStorage.setItem('tokenlab-theme', mode);
+      try { localStorage.setItem('tokenlab-theme', mode); } catch {}
       const btn = $('themeBtn');
       btn.innerHTML = mode === 'dark' ? ICONS.sun : ICONS.moon;
       btn.title = mode === 'dark' ? 'Light mode' : 'Dark mode';
       btn.setAttribute('aria-label', mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode');
     }
-    applyTheme(localStorage.getItem('tokenlab-theme') === 'dark' ? 'dark' : 'light');
+    applyTheme((() => { try { return localStorage.getItem('tokenlab-theme'); } catch { return null; } })() === 'dark' ? 'dark' : 'light');
     $('settingsBtn').innerHTML = ICONS.settings;
     function setRefreshIdle() {
       $('refresh').disabled = false;
@@ -85,6 +85,7 @@
       version: '',
       /** Server local-day start for "today" (ISO) */
       todayStartsAt: null,
+      timezone: 'local',
       scanning: false,
       awaitingData: true, // until first non-empty scan or confirmed idle empty
       scanRevision: 0,
@@ -95,6 +96,10 @@
       loading: false,
       /** If a quiet reload was skipped while busy, run again right after */
       pendingLoad: false,
+      /** A coalesced reload must stay forced if any of the requests merged into it was forced */
+      pendingForce: false,
+      /** Consecutive failed background fetches; >=2 marks the data as stale/offline */
+      failures: 0,
     };
     let pricingRevision = 0;
 
@@ -115,6 +120,7 @@
       const quiet = opts.quiet === true;
       if (state.loading) {
         state.pendingLoad = true;
+        if (opts.force) state.pendingForce = true;
         if (!quiet) {
           // User-facing action: show spinner intent even if coalesced
           $('fetchSpin')?.classList.remove('hidden');
@@ -152,11 +158,37 @@
       return Number.isNaN(t) ? null : t;
     }
 
-    /** Match aggregate.ts hour key: UTC `YYYY-MM-DDTHH:00` */
+    let hourKeyFormatter = null;
+    let hourKeyFormatterZone = null;
+
+    /**
+     * Match the server hour key: zone-local wall time `YYYY-MM-DDTHH:00`, in the
+     * zone the server reports (`/api/health.timezone`; "local" = this host).
+     */
     function hourKeyFromDate(d) {
-      return d.toISOString().slice(0, 13) + ':00';
+      const zone = state.timezone && state.timezone !== 'local' ? state.timezone : '';
+      if (!hourKeyFormatter || hourKeyFormatterZone !== zone) {
+        try {
+          hourKeyFormatter = new Intl.DateTimeFormat('en-CA', {
+            ...(zone ? { timeZone: zone } : {}),
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', hourCycle: 'h23',
+          });
+        } catch {
+          hourKeyFormatter = new Intl.DateTimeFormat('en-CA', {
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', hourCycle: 'h23',
+          });
+        }
+        hourKeyFormatterZone = zone;
+      }
+      const p = {};
+      for (const part of hourKeyFormatter.formatToParts(d)) p[part.type] = part.value;
+      const hh = p.hour === '24' ? '00' : p.hour;
+      return `${p.year}-${p.month}-${p.day}T${hh}:00`;
     }
 
+    /** Hour keys are wall-clock strings: read them as UTC fields, never shift. */
     function parseHourKey(key) {
       const s = String(key || '');
       if (/^\d{4}-\d{2}-\d{2}T\d{2}:00$/.test(s)) return new Date(s + ':00.000Z');
@@ -166,13 +198,15 @@
     function formatHourLabel(key, withDate) {
       const d = parseHourKey(key);
       if (Number.isNaN(d.getTime())) return String(key || '\u2014');
+      const wall = /^\d{4}-\d{2}-\d{2}T\d{2}:00$/.test(String(key || '')) ? { timeZone: 'UTC' } : {};
       if (withDate) {
         return d.toLocaleString(undefined, {
+          ...wall,
           month: 'short', day: 'numeric',
           hour: '2-digit', minute: '2-digit', hour12: false,
         });
       }
-      return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+      return d.toLocaleTimeString(undefined, { ...wall, hour: '2-digit', minute: '2-digit', hour12: false });
     }
 
     /** Parse day key `YYYY-MM-DD` (UTC date bucket from aggregate). */
@@ -429,14 +463,26 @@
       end.setMinutes(0, 0, 0);
       let start;
       if (period === 'today') {
-        start = new Date();
-        start.setHours(0, 0, 0, 0);
+        // Server-resolved start of "today" (Settings timezone); fall back to browser midnight.
+        const ts = state.todayStartsAt ? new Date(state.todayStartsAt) : null;
+        if (ts && !Number.isNaN(ts.getTime())) {
+          start = new Date(Math.floor(ts.getTime() / 3_600_000) * 3_600_000);
+        } else {
+          start = new Date();
+          start.setHours(0, 0, 0, 0);
+        }
+        if (start.getTime() > end.getTime()) start = new Date(end.getTime());
       } else {
-        start = new Date(end.getTime() - 23 * 3_600_000);
+        // The server window is now-24h, so the hour bucket containing that
+        // instant is included in the totals: up to 25 buckets.
+        start = new Date(Math.floor((Date.now() - 24 * 3_600_000) / 3_600_000) * 3_600_000);
       }
       const out = [];
+      const seen = new Set();
       for (let t = start.getTime(); t <= end.getTime(); t += 3_600_000) {
         const key = hourKeyFromDate(new Date(t));
+        if (seen.has(key)) continue; // DST fall-back repeats a wall hour
+        seen.add(key);
         out.push(byKey.get(key) || blank(key));
       }
       return out;
@@ -459,7 +505,9 @@
 
     function setActive(segEl, attr, value) {
       segEl.querySelectorAll('.seg-btn').forEach((b) => {
-        b.classList.toggle('active', b.getAttribute(attr) === value || (value === '' && b.getAttribute(attr) === ''));
+        const on = b.getAttribute(attr) === value || (value === '' && b.getAttribute(attr) === '');
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
     }
 
@@ -557,6 +605,10 @@
     function updateMeta(version) {
       const scanHint = state.scanning ? ' \u00B7 scanning\u2026' : (state.awaitingData ? ' \u00B7 waiting\u2026' : '');
       const v = version || state.version || '';
+      if (state.failures >= 2) {
+        $('meta').textContent = `v${v} · Offline - showing last data`;
+        return;
+      }
       $('meta').textContent = `v${v}${scanHint}`;
 
     }
@@ -900,20 +952,35 @@
     const periodLoadCache = new Map();
     const PERIOD_CACHE_MAX = 12;
 
-    function periodCacheKey() {
+    /**
+     * Relative windows (today/24h/7d/...) move with the clock, so the key carries
+     * a one-minute bucket: entries expire on their own and midnight rolls over.
+     */
+    function periodCacheKey(o = {}) {
+      const period = o.period ?? (state.period || 'all');
       return [
-        state.period || 'all',
-        state.groupBy,
-        state.viewMode,
-        state.scanRevision,
-        typeof pricingRevision === 'number' ? pricingRevision : 0,
+        period,
+        o.groupBy ?? state.groupBy,
+        o.viewMode ?? state.viewMode,
+        o.scanRevision ?? state.scanRevision,
+        o.pricingRevision ?? (typeof pricingRevision === 'number' ? pricingRevision : 0),
+        period === 'all' ? 0 : Math.floor(Date.now() / 60000),
       ].join('|');
+    }
+
+    function drainPendingLoad() {
+      if (!state.pendingLoad) return;
+      const force = state.pendingForce;
+      state.pendingLoad = false;
+      state.pendingForce = false;
+      void load({ quiet: true, force });
     }
 
     async function load(opts = {}) {
       const quiet = opts.quiet === true;
       if (state.loading) {
         state.pendingLoad = true;
+        if (opts.force) state.pendingForce = true;
         return;
       }
       state.loading = true;
@@ -925,6 +992,10 @@
 
       // Serve from client cache first (period tab switch without re-fetch)
       const cacheKey = periodCacheKey();
+      const startedWith = {
+        period: state.period || 'all', groupBy: state.groupBy, viewMode: state.viewMode,
+        scanRevision: state.scanRevision, pricingRevision: typeof pricingRevision === 'number' ? pricingRevision : 0,
+      };
       if (!opts.force && periodLoadCache.has(cacheKey)) {
         const hit = periodLoadCache.get(cacheKey);
         try {
@@ -932,10 +1003,7 @@
         } finally {
           state.loading = false;
           $('fetchSpin').classList.add('hidden');
-          if (state.pendingLoad) {
-            state.pendingLoad = false;
-            void load({ quiet: true });
-          }
+          drainPendingLoad();
         }
         return;
       }
@@ -968,15 +1036,33 @@
         const cacheable = !health.scanning
           && !stats.error && !!stats.totals
           && !((health.eventCount || 0) === 0 && !health.scanRevision);
-        if (cacheable) {
+        // Skip caching when the request raced with a period switch or a scan/pricing
+        // bump (e.g. SSE cleared the cache mid-flight): it would be re-inserted stale.
+        const unchanged = startedWith.period === (state.period || 'all')
+          && startedWith.groupBy === state.groupBy && startedWith.viewMode === state.viewMode
+          && startedWith.scanRevision === state.scanRevision
+          && startedWith.pricingRevision === (typeof pricingRevision === 'number' ? pricingRevision : 0);
+        if (cacheable && unchanged) {
           if (periodLoadCache.size >= PERIOD_CACHE_MAX) {
             const first = periodLoadCache.keys().next().value;
             periodLoadCache.delete(first);
           }
           periodLoadCache.set(cacheKey, payload);
         }
-        applyLoadedPayload(payload, { fromCache: false });
+        // A period/group/view switch during the fetch queued its own reload
+        // (requestLoad coalesces); rendering this payload would mix old data
+        // with the new state, so drop it.
+        const stale = startedWith.period !== (state.period || 'all')
+          || startedWith.groupBy !== state.groupBy
+          || startedWith.viewMode !== state.viewMode;
+        if (stale) {
+          state.pendingLoad = true;
+        } else {
+          applyLoadedPayload(payload, { fromCache: false });
+        }
       } catch {
+        state.failures += 1;
+        if (state.failures >= 2) updateMeta();
         if (!quiet) $('meta').innerHTML = '<span class="err">Server unreachable. Start TokenLab, then reload.</span>';
         // Still retry while bootstrapping empty UI
         if (state.awaitingData || state.scanning) scheduleScanPoll();
@@ -984,10 +1070,7 @@
         state.loading = false;
         $('fetchSpin').classList.add('hidden');
         // Drain coalesced reloads so scan/token updates never get dropped
-        if (state.pendingLoad) {
-          state.pendingLoad = false;
-          void load({ quiet: true });
-        }
+        drainPendingLoad();
       }
     }
 
@@ -995,6 +1078,8 @@
       const { stats, seriesStats, health, eventsRes, since, hourly } = payload;
       void meta;
 
+      if (health && typeof health.timezone === 'string' && health.timezone) state.timezone = health.timezone;
+      if (!meta.fromCache) state.failures = 0;
       state.totals = stats.totals || {};
       // Period RPM: active-minutes mean from filtered events (not wall-clock span)
       if (stats.usageRpm && typeof stats.usageRpm === 'object') state.usageRpm = stats.usageRpm;
@@ -1024,6 +1109,7 @@
       if (typeof health.scanRevision === 'number') state.scanRevision = health.scanRevision;
       if (typeof health.scanUpdatedAt === 'number') state.scanUpdatedAt = health.scanUpdatedAt;
       if (typeof health.pricingRevision === 'number') pricingRevision = health.pricingRevision;
+      if (typeof health.timezone === 'string' && health.timezone) state.timezone = health.timezone;
       if (typeof health.todayStartsAt === 'string' && health.todayStartsAt) {
         state.todayStartsAt = health.todayStartsAt;
       }
@@ -1063,6 +1149,7 @@
         ]);
         // A period switch happened while the request was in flight; let the
         // normal load path render the selected period instead.
+        state.failures = 0;
         if (periodAtStart !== state.period) return;
         state.scanning = Boolean(health.scanning);
         if (typeof health.scanRevision === 'number') state.scanRevision = health.scanRevision;
@@ -1074,6 +1161,8 @@
         renderRecent(recentEventsForDisplay(eventsRes, since));
       } catch {
         // The regular dashboard load / SSE reconnect remains the fallback.
+        state.failures += 1;
+        if (state.failures >= 2) updateMeta();
       } finally {
         recentRefreshInFlight = false;
       }
@@ -1087,6 +1176,8 @@
       const delay = state.scanning ? 2500 : 2000;
       scanPollTimer = setTimeout(() => {
         scanPollTimer = 0;
+        // Hidden tabs catch up via the visibilitychange handler.
+        if (document.hidden) return;
         requestLoad({ quiet: true });
       }, delay);
     }
@@ -1154,15 +1245,23 @@
     requestLoad();
     // Background refresh once per minute — skip while scanning (SSE + scan poll handle that)
     setInterval(() => {
-      if (state.scanning) return;
+      if (state.scanning || document.hidden) return;
       void requestLoad({ quiet: true });
     }, 60_000);
 
     // Keep only the Recent requests card hot; reloading full period stats every
     // few seconds would defeat the period cache and make large histories lag.
     setInterval(() => {
+      if (document.hidden) return;
       void refreshRecentOnly();
     }, 60_000);
+
+    // Catch up once when a hidden tab becomes visible again.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      void requestLoad({ quiet: true });
+      void refreshRecentOnly();
+    });
 
     // Realtime: pricing rate changes + scan completion (fills empty bootstrap UI)
     function watchLiveStream() {
@@ -1203,7 +1302,9 @@
                 if (typeof msg.eventCount === 'number') state.lastEventCount = msg.eventCount;
                 if ((msg.eventCount || 0) > 0) state.awaitingData = false;
                 const now = Date.now();
-                if (!state._lastProgressLoadAt || now - state._lastProgressLoadAt > 2500) {
+                if (document.hidden) {
+                  // visibilitychange reloads when the tab is shown again
+                } else if (!state._lastProgressLoadAt || now - state._lastProgressLoadAt > 2500) {
                   state._lastProgressLoadAt = now;
                   requestLoad({ quiet: true });
                 } else {
@@ -1237,11 +1338,17 @@
       // Backup poll — SSE is primary; keep interval light to avoid extra /api/health load
       let healthPollBusy = false;
       setInterval(async () => {
-        if (healthPollBusy) return;
+        if (healthPollBusy || document.hidden) return;
         healthPollBusy = true;
         try {
           const h = await fetchJson('/api/health', {}, 4000);
           let need = false;
+          if (state.failures > 0) {
+            // Server is back: refresh immediately and clear the offline chip.
+            state.failures = 0;
+            need = true;
+            updateMeta();
+          }
           if (h.pricingRevision && h.pricingRevision !== pricingRevision) {
             need = true;
           }
@@ -1264,7 +1371,8 @@
             scheduleScanPoll();
           }
         } catch {
-          // offline
+          state.failures += 1;
+          if (state.failures >= 2) updateMeta();
         } finally {
           healthPollBusy = false;
         }

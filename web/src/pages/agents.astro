@@ -21,11 +21,11 @@ import agentsMain from '../scripts/agents-main.js?raw';
       <option value="30d">30 days</option>
       <option value="">All time</option>
     </select>
-    <div class="filter-tabs" id="filterTabs" role="tablist">
-      <button type="button" data-filter="all" class="active">All</button>
-      <button type="button" data-filter="live">Live</button>
-      <button type="button" data-filter="detected">Detected</button>
-      <button type="button" data-filter="offline">Offline</button>
+    <div class="filter-tabs" id="filterTabs" role="group" aria-label="Filter agents">
+      <button type="button" data-filter="all" class="active" aria-pressed="true">All</button>
+      <button type="button" data-filter="live" aria-pressed="false">Live</button>
+      <button type="button" data-filter="detected" aria-pressed="false">Detected</button>
+      <button type="button" data-filter="offline" aria-pressed="false">Offline</button>
     </div>
     <input class="search" id="providerSearch" type="search" placeholder="Search agents&hellip;" enterkeyhint="search" autocomplete="off" />
   </div>

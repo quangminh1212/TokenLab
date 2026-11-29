@@ -239,27 +239,42 @@ static CONFIG_WRITE: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mu
 /// True while config.json exists but could not be parsed (kept on disk, backed up).
 static CONFIG_CORRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Write `contents` to `path` via a unique temp file + rename. Falls back to a
-/// direct write if the rename keeps failing (locked target on Windows).
+/// Write `contents` to `path` via a unique temp file (fsynced) + rename. Never
+/// falls back to an in-place truncating write: on failure the old file stays intact.
 pub(crate) async fn write_atomic(path: &str, contents: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let tmp = format!("{}.{}.{}.tmp", path, std::process::id(), now);
-    if tokio::fs::write(&tmp, contents).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return tokio::fs::write(path, contents).await;
+    let write_res: std::io::Result<()> = async {
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        f.write_all(contents).await?;
+        f.flush().await?;
+        f.sync_all().await?;
+        Ok(())
     }
-    for attempt in 0..4u64 {
-        if tokio::fs::rename(&tmp, path).await.is_ok() {
-            return Ok(());
+    .await;
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    let mut last_err = None;
+    for attempt in 0..8u64 {
+        match tokio::fs::rename(&tmp, path).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
         }
         tokio::time::sleep(std::time::Duration::from_millis(40 * (attempt + 1))).await;
     }
-    let r = tokio::fs::write(path, contents).await;
     let _ = tokio::fs::remove_file(&tmp).await;
-    r
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+}
+
+/// Strip a UTF-8 BOM so editors that add one do not make config.json "corrupt".
+fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
 }
 
 fn build_sync_view(c: &XlabTokenConfig) -> XlabTokenConfig {
@@ -430,6 +445,7 @@ pub async fn load_config() -> XlabTokenConfig {
                 Ok(s) => s,
                 Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
             };
+            let raw = strip_bom(&raw).to_string();
             let parsed = serde_json::from_str::<Value>(&raw);
             if !matches!(parsed, Ok(Value::Object(_))) && !raw.trim().is_empty() {
                 // Keep the unreadable file so it is never silently lost.
@@ -550,6 +566,20 @@ pub async fn save_config(next: &XlabTokenConfig) -> anyhow::Result<XlabTokenConf
     save_config_inner(next).await
 }
 
+/// Atomic read-modify-write: holds the config write lock across load, `f` and
+/// save so concurrent updaters (config PUT, gist upload, custom rates) cannot
+/// overwrite each other with a stale snapshot. `f` must not call config
+/// functions that take the lock (it is synchronous, so it cannot await them).
+pub async fn update_config<F>(f: F) -> anyhow::Result<XlabTokenConfig>
+where
+    F: FnOnce(&XlabTokenConfig) -> anyhow::Result<XlabTokenConfig>,
+{
+    let _g = CONFIG_WRITE.lock().await;
+    let prev = load_config().await;
+    let next = f(&prev)?;
+    save_config_inner(&next).await
+}
+
 async fn save_config_inner(next: &XlabTokenConfig) -> anyhow::Result<XlabTokenConfig> {
     let mut merged = merge_config(&default_config(), next);
     merged.timezone = Some(normalize_timezone(merged.timezone.as_deref()));
@@ -614,6 +644,12 @@ pub(crate) static TEST_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_bom_works() {
+        assert_eq!(strip_bom("\u{feff}{}"), "{}");
+        assert_eq!(strip_bom("{}"), "{}");
+    }
 
     #[test]
     fn defaults_merge() {

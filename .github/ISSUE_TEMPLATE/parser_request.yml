@@ -1,0 +1,57 @@
+name: Parser request
+description: Support a new AI coding agent, or fix how an existing one is parsed
+title: "[parser] "
+labels: ["parser"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A short log sample lets us write a parser quickly. Remove prompts, code, paths, emails and secrets first.
+  - type: input
+    id: version
+    attributes:
+      label: TokenLab version
+      description: Output of `tokenlab --version`, or the `tokenlab_version` from the MCP `environment_info` tool.
+      placeholder: "1.0.8"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Windows 11 / macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent name and version
+    validations:
+      required: true
+  - type: input
+    id: location
+    attributes:
+      label: Where the agent stores its logs
+      description: Use a generic form such as `~/.agent/sessions/*.jsonl`, not your real path.
+  - type: textarea
+    id: sample
+    attributes:
+      label: Log sample (secrets removed)
+      description: A few lines that include token counts and the model name.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected versus actual
+      description: Numbers you expect TokenLab to show versus what it shows (or nothing).
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed personal paths, emails and tokens from everything I pasted (scrubbed paths/tokens).
+          required: true
+        - label: This issue was drafted with AI help via the TokenLab MCP server (optional).
+          required: false

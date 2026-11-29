@@ -3,13 +3,46 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  consistency:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cargo version matches top changelog section
+        shell: bash
+        run: |
+          cargo_v=$(grep -m1 '^version = ' rust/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          log_v=$(grep -m1 -E '^## \[[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | sed -E 's/^## \[([^]]+)\].*/\1/')
+          echo "Cargo.toml=$cargo_v CHANGELOG.md=$log_v"
+          test "$cargo_v" = "$log_v" || { echo "::error::Cargo.toml version and top CHANGELOG.md release differ"; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            test "v$cargo_v" = "${GITHUB_REF_NAME}" || { echo "::error::tag does not match Cargo.toml version"; exit 1; }
+          fi
+      - name: version.rs must match Cargo.toml
+        shell: bash
+        run: |
+          cargo_v=$(grep -m1 '^version = ' rust/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          line=$(grep -E 'VERSION: &str' rust/src/version.rs)
+          if echo "$line" | grep -q 'env!("CARGO_PKG_VERSION")'; then
+            echo "version.rs derives the version from Cargo.toml"
+          elif echo "$line" | grep -qF "\"$cargo_v\""; then
+            echo "version.rs literal matches Cargo.toml ($cargo_v)"
+          else
+            echo "::error::rust/src/version.rs VERSION does not match Cargo.toml ($cargo_v); use env!(\"CARGO_PKG_VERSION\")"; exit 1
+          fi
+
   build-test:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -22,17 +55,63 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
       - name: Build UI
-        run: npm install && npm run build
+        run: npm ci && npm run build
         working-directory: web
+      - name: Verify UI assets are tracked
+        shell: bash
+        run: test -f web/dist/assets/logo.png && test -f web/dist/assets/favicon-32x32.png
+      - name: Format check
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --check
+        working-directory: rust
+        continue-on-error: true
       - name: Test
-        run: cargo test
+        run: cargo test --locked
         working-directory: rust
         env:
           TOKENLAB_SKIP_WEB_BUILD: "1"
+      # The fat-LTO release build is slow: only on Windows (the shipped target) and on tags.
       - name: Build release
-        run: cargo build --release
+        if: matrix.os == 'windows-latest' || startsWith(github.ref, 'refs/tags/v')
+        run: cargo build --release --locked
         working-directory: rust
         env:
           TOKENLAB_SKIP_WEB_BUILD: "1"
+      - name: Upload release binary
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokenlab-${{ matrix.os }}
+          path: |
+            rust/target/release/tokenlab
+            rust/target/release/tokenlab.exe
+          if-no-files-found: ignore
+
+  release:
+    name: Publish GitHub Release
+    needs: [consistency, build-test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tokenlab-windows-latest
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum tokenlab.exe > tokenlab.exe.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/tokenlab.exe
+            dist/tokenlab.exe.sha256
+          generate_release_notes: true

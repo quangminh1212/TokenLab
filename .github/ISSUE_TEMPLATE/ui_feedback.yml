@@ -1,0 +1,49 @@
+name: UI feedback
+description: Layout, colors, readability or usability of the dashboard
+title: "[ui] "
+labels: ["ui"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The design rules are in docs/DESIGN.md. Screenshots are welcome; blur anything personal first.
+  - type: input
+    id: version
+    attributes:
+      label: TokenLab version
+      description: Output of `tokenlab --version`, or the `tokenlab_version` from the MCP `environment_info` tool.
+      placeholder: "1.0.8"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Windows 11 / macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and window size
+      placeholder: "Chrome 130, 1440x900"
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected versus actual
+      description: What you expected to see and what you see instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed personal paths, emails and tokens from everything I pasted (scrubbed paths/tokens).
+          required: true
+        - label: This issue was drafted with AI help via the TokenLab MCP server (optional).
+          required: false

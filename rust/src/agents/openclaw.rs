@@ -8,7 +8,7 @@
 //! Usage from assistant message.usage / modelId.
 
 use crate::agents::shared::env::{path_env, unique};
-use crate::agents::shared::usage_fields::{extract_model, extract_timestamp, extract_token_buckets};
+use crate::agents::shared::usage_fields::{extract_model, extract_timestamp, extract_token_buckets, TokenBuckets};
 use crate::agents::{parse_fn, AgentModule};
 use crate::pricing::apply_pricing;
 use crate::types::{AgentId, UsageEvent};
@@ -240,7 +240,7 @@ fn query_rows(conn: &rusqlite::Connection, sql: &str) -> Option<Vec<Map<String, 
 
 fn parse_openclaw_database(db_path: &str) -> Vec<UsageEvent> {
     let mut events: Vec<UsageEvent> = Vec::new();
-    let conn = match rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    let conn = match super::shared::open_readonly(db_path) {
         Ok(c) => c,
         Err(_) => return events,
     };
@@ -329,7 +329,7 @@ fn parse_openclaw_database(db_path: &str) -> Vec<UsageEvent> {
             continue;
         }
         let usage = g(message, "usage").or_else(|| g(record, "usage")).or_else(|| g(record, "token_usage"));
-        let buckets = match extract_token_buckets(usage.or(message)) {
+        let buckets = match extract_token_buckets(usage.or(message)).map(TokenBuckets::net) {
             Some(b)
                 if b.input_tokens + b.output_tokens + b.cache_read_tokens + b.cache_write_tokens > 0.0 =>
             {
@@ -420,7 +420,7 @@ async fn parse_session_file(events: &mut Vec<UsageEvent>, file: &str, seen: &mut
         // assistant / message with usage
         let msg = obj_like(g(r, "message")).or(r);
         let usage = g(msg, "usage").or_else(|| g(r, "usage")).or_else(|| g(r, "token_usage"));
-        let buckets = match extract_token_buckets(usage.or(msg)) {
+        let buckets = match extract_token_buckets(usage.or(msg)).map(TokenBuckets::net) {
             Some(b) => b,
             None => continue,
         };

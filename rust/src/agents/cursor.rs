@@ -163,6 +163,7 @@ fn push_from_object(events: &mut Vec<UsageEvent>, row: &Value, file: &str, idx: 
     let ts = nonempty_str(r, "timestamp")
         .or_else(|| nonempty_str(r, "createdAt"))
         .or_else(|| nonempty_str(r, "date"))
+        .or_else(|| crate::agents::shared::usage_fields::file_mtime_iso(file))
         .unwrap_or_else(|| to_iso_string(now_ms()).unwrap_or_default());
 
     events.push(apply_pricing(UsageEvent {

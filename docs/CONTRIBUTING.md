@@ -13,8 +13,8 @@ Thank you for your interest in contributing to TokenLab! This document provides 
 
 ### Prerequisites
 
-- Node.js 20+
-- npm or yarn
+- Rust stable (1.85 or newer) with `cargo`
+- Node.js 22 and npm (only for the web UI in `web/`; CI uses Node 22)
 - Git
 
 ### Setup
@@ -22,16 +22,16 @@ Thank you for your interest in contributing to TokenLab! This document provides 
 1. Fork the repository
 2. Clone your fork:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/XLab_Token.git
-   cd XLab_Token
+   git clone https://github.com/YOUR_USERNAME/TokenLab.git
+   cd TokenLab
    ```
-3. Install dependencies:
+3. Build the web UI (the Rust server embeds `web/dist`):
    ```bash
-   npm install
+   cd web && npm ci && npm run build
    ```
-4. Build the project:
+4. Check the Rust backend (fast, no release build):
    ```bash
-   npm run build
+   cd rust && cargo check --tests
    ```
 
 ## Development Workflow
@@ -78,23 +78,23 @@ feat(claude-code): add support for new session format
 
 1. Update documentation if needed
 2. Add tests for new features or bug fixes
-3. Ensure all tests pass: `npm test`
-4. Run type checking: `npm run typecheck`
-5. Update CHANGELOG.md
+3. Ensure all tests pass: `cargo test` in `rust/`
+4. Ensure the UI builds: `npm run build` in `web/`
+5. Update the root `CHANGELOG.md` (the only changelog; CI checks it against `rust/Cargo.toml`)
 6. Submit a pull request with a clear description
 
 ### Code Style
 
-- Use TypeScript for new code
+- Backend code is Rust (run `cargo fmt` and keep `cargo check --tests` warning-free); the UI is Astro in `web/`
 - Follow existing code style
-- Add JSDoc comments for public functions
+- Add doc comments (`///`) for public functions
 - Keep functions small and focused
 - Write meaningful variable names
 
 ### UI changes
 
 - UI changes in `web/` must follow `.claude/skills/frontend-design` and `docs/DESIGN.md`.
-- Keep the XLab teal palette and the light and dark themes; avoid the generic tells listed in the brief.
+- Keep the logo-derived teal palette and the light and dark themes; avoid the generic tells listed in the brief.
 - Run `npm run build` in `web/` before committing; the Rust server embeds `web/dist`.
 
 ## Testing
@@ -102,8 +102,11 @@ feat(claude-code): add support for new session format
 ### Running Tests
 
 ```bash
-npm test
+cd rust
+cargo test
 ```
+
+Set `TOKENLAB_SKIP_WEB_BUILD=1` to skip the UI build in `build.rs` when `web/dist` is already built (this is what CI does).
 
 ### Writing Tests
 
@@ -116,9 +119,9 @@ npm test
 
 To add support for a new AI agent:
 
-1. Create a new directory in `src/agents/<agent-name>/`
-2. Implement the agent module following the `AgentModule` interface
-3. Add the agent to the registry in `src/agents/index.ts`
+1. Create a parser module in `rust/src/agents/` (for example `rust/src/agents/<agent_name>.rs`)
+2. Implement it following the existing agent parsers there
+3. Register the agent in the agent registry under `rust/src/agents/`
 4. Add tests for the new agent
 5. Update documentation
 
@@ -133,9 +136,13 @@ To add support for a new AI agent:
 
 ### API Documentation
 
-- Update JSDoc comments for public APIs
+- Update doc comments for public APIs
 - Document new endpoints in HTTP API section
 - Keep data model documentation current
+
+## Security
+
+Report vulnerabilities privately through GitHub security advisories, not public issues. See [SECURITY.md](SECURITY.md).
 
 ## Issue Reporting
 
@@ -143,7 +150,7 @@ When reporting issues:
 
 1. Use the issue template
 2. Provide clear steps to reproduce
-3. Include environment information (OS, Node.js version, etc.)
+3. Include environment information (OS, TokenLab version, etc.)
 4. Add relevant logs or error messages
 5. Label issues appropriately
 

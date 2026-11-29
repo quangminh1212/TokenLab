@@ -128,12 +128,16 @@ fn is_zstd(file: &str) -> bool {
 
 /// All lines of a session file; `Err` when the file cannot be read or a `.zstd` file is damaged.
 fn read_session_lines(file: &str) -> Result<Vec<String>, ()> {
-    let bytes = std::fs::read(file).map_err(|_| ())?;
+    let bytes = std::fs::read(file).map_err(|e| {
+        eprintln!("[tokenlab] dsh: cannot read {}: {}", file, e);
+    })?;
     if !is_zstd(file) {
         let text = String::from_utf8_lossy(&bytes);
         return Ok(raw_lines(&text).into_iter().map(|s| s.to_string()).collect());
     }
-    let frames = decompress_zstd_frames(&bytes).map_err(|_| ())?;
+    let frames = decompress_zstd_frames(&bytes).map_err(|e| {
+        eprintln!("[tokenlab] dsh: zstd decompress failed for {}: {}", file, e);
+    })?;
     let mut pending = String::new();
     let mut lines = Vec::new();
     for f in frames {
@@ -334,10 +338,13 @@ fn parse_session_file_sync(file: &str) -> Option<Vec<UsageEvent>> {
         } else {
             explicit_usage
         };
-        let buckets = match extract_token_buckets(usage) {
+        let raw_buckets = match extract_token_buckets(usage) {
             Some(b) => b,
             None => continue,
         };
+        // Read the flags before net() clears `input_includes_cache`.
+        let source_reported = raw_buckets.cache_reported == Some(true) || raw_buckets.input_includes_cache == Some(true);
+        let buckets = raw_buckets.net();
 
         let source = obj_like(g(message, "source"));
         let model = extract_model(&[source, data_o]).or_else(|| current_model.clone());
@@ -346,7 +353,7 @@ fn parse_session_file_sync(file: &str) -> Option<Vec<UsageEvent>> {
         }
 
         // Unknown cache read is reported as zero and the prompt counted as fresh input.
-        let reported = buckets.input_includes_cache == Some(true) || buckets.cache_read_tokens > 0.0;
+        let reported = source_reported || buckets.cache_read_tokens > 0.0;
         let (input_tokens, cache_read_tokens) = if reported {
             (buckets.input_tokens, buckets.cache_read_tokens)
         } else {

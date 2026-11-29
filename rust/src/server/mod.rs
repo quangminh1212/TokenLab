@@ -49,9 +49,9 @@ use crate::backup::{
     SaveScanCacheOpts, SettingsBackupOpts, UploadOpts,
 };
 use crate::config::{
-    config_from_value, config_path, full_scan_interval_minutes, get_config_sync, load_config, save_config,
+    config_from_value, config_path, full_scan_interval_minutes, get_config_sync, load_config,
     scan_interval_minutes, scan_periodic_enabled, set_custom_rates, set_scan_cache_rates_version,
-    to_map as config_to_map, XlabTokenConfig,
+    to_map as config_to_map, update_config, XlabTokenConfig,
 };
 use crate::flag_report::{compute_flag_report, resolve_flag_thresholds, FlagThresholds};
 use crate::live_rate::{build_recent_live_events, compute_dashboard_live_rate, RecentLiveOptions};
@@ -505,6 +505,12 @@ type AgentsFuture = Shared<BoxFuture<'static, Arc<Vec<AgentStatus>>>>;
 const LIVE_RATE_TTL_MS: f64 = 2_500.0;
 const AGENTS_PATH_TTL_MS: f64 = 8_000.0;
 const QUICK_SAVE_MIN_MS: f64 = 5.0 * 60_000.0;
+/// Max age of the precomputed Today/24h/7d/30d index and of period memos.
+const DASH_INDEX_MAX_AGE_MS: f64 = 60_000.0;
+/// Overall deadlines so a hung parser can never wedge scanning forever.
+const FULL_SCAN_DEADLINE_SECS: u64 = 20 * 60;
+const LIGHT_SCAN_DEADLINE_SECS: u64 = 5 * 60;
+const MANUAL_SCAN_DEADLINE_SECS: u64 = 30 * 60;
 
 /// Run `fut` on its own task (so it survives the caller going away, e.g. an
 /// HTTP client disconnecting) and hand out a clonable handle on its result.
@@ -552,6 +558,10 @@ struct Inner {
     /// Single-pass period stats for Today/24h/7D/30D/All.
     dash_period_stats: Option<Arc<IndexMap<DashPeriodKey, PrecomputedPeriodStats>>>,
     dash_period_stats_building: bool,
+    /// When (ms) and for which local day the period index was computed; the
+    /// Today/24h/7d/30d windows are `now`-relative so the index expires.
+    dash_period_built_at: f64,
+    dash_period_day_start: f64,
     /// Events from other machines / restore: survive local rescans.
     imported_events: Arc<Vec<UsageEvent>>,
     scanning: bool,
@@ -567,7 +577,7 @@ struct Inner {
     pricing_revision: u64,
     pricing_updated_at: f64,
     /// SSE clients (pricing + scan status).
-    listeners: Vec<mpsc::UnboundedSender<String>>,
+    listeners: Vec<mpsc::Sender<Arc<str>>>,
     agents_status_cache: Option<AgentsStatusCache>,
     agents_status_promise: Option<AgentsFuture>,
     /// agentId -> mirrored Ubuntu roots (local paths) + machine scope.
@@ -589,6 +599,13 @@ pub(crate) struct AppState {
     #[allow(dead_code)]
     port: u16,
     no_ui: bool,
+    /// Set when the boot load/merge of the on-disk scan cache failed: the
+    /// in-memory cache is then NOT authoritative and must never be saved over
+    /// the (still good) files on disk.
+    cache_load_failed: std::sync::atomic::AtomicBool,
+    /// Serializes read-modify-write publishes of the event cache (scan publish,
+    /// light delta, high-water reconcile, restore) so none overwrites another.
+    publish_lock: tokio::sync::Mutex<()>,
     started_at: f64,
     handle: tokio::runtime::Handle,
     /// Flipped to `true` by `ServerHandle::close` so SSE pings stop and streams end.
@@ -981,6 +998,8 @@ impl AppState {
                 live_rate_memo: None,
                 dash_period_stats: None,
                 dash_period_stats_building: false,
+                dash_period_built_at: 0.0,
+                dash_period_day_start: 0.0,
                 imported_events: Arc::new(Vec::new()),
                 scanning: false,
                 scan_promise: None,
@@ -1009,6 +1028,8 @@ impl AppState {
             host,
             port,
             no_ui,
+            cache_load_failed: std::sync::atomic::AtomicBool::new(false),
+            publish_lock: tokio::sync::Mutex::new(()),
             started_at: now,
             handle,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -1016,12 +1037,18 @@ impl AppState {
         }
     }
 
+    fn loopback_bound(&self) -> bool {
+        matches!(self.host.trim().to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    }
+
     // ----- SSE -------------------------------------------------------------
 
     fn broadcast_stream(&self, payload: Value) {
-        let data = format!("data: {}\n\n", serde_json::to_string(&payload).unwrap_or_else(|_| "null".into()));
+        // Serialize once; a full queue (stalled client) or closed channel drops the listener.
+        let data: Arc<str> =
+            Arc::from(format!("data: {}\n\n", serde_json::to_string(&payload).unwrap_or_else(|_| "null".into())));
         let mut g = self.inner.lock();
-        g.listeners.retain(|tx| tx.send(data.clone()).is_ok());
+        g.listeners.retain(|tx| tx.try_send(data.clone()).is_ok());
     }
 
     fn bump_pricing(&self, reason: &str) {
@@ -1232,29 +1259,36 @@ impl AppState {
     /// Reprice keeps timestamps/order: retain the sort index, only invalidate
     /// the period memo.
     async fn reprice_cache(self: &Arc<Self>, force_table: bool) {
-        for _ in 0..4 {
+        // Always compute outside the lock; retry while scans swap the cache.
+        for attempt in 0..16u64 {
             let snapshot = self.inner.lock().cache.clone();
             let source = snapshot.clone();
             let repriced = match tokio::task::spawn_blocking(move || reprice_events(&source, force_table)).await {
                 Ok(r) => Arc::new(r),
                 Err(_) => return,
             };
-            let mut g = self.inner.lock();
-            if Arc::ptr_eq(&g.cache, &snapshot) {
-                g.cache = repriced;
-                g.read_cache = g.cache.clone();
-                g.read_cache_ts = g.cache_ts.clone();
-                g.period_stats_memo.clear();
-                g.live_rate_memo = None;
-                return;
+            {
+                let mut g = self.inner.lock();
+                if Arc::ptr_eq(&g.cache, &snapshot) {
+                    g.cache = repriced;
+                    g.read_cache = g.cache.clone();
+                    g.read_cache_ts = g.cache_ts.clone();
+                    g.period_stats_memo.clear();
+                    g.cost_report_memo.clear();
+                    g.live_rate_memo = None;
+                    // Costs changed: the precomputed period index is stale.
+                    g.dash_period_stats = None;
+                    return;
+                }
             }
+            tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
         }
+        swarn("[tokenlab] reprice skipped: cache kept changing; next scan/pricing change will retry");
         let mut g = self.inner.lock();
-        g.cache = Arc::new(reprice_events(&g.cache, force_table));
-        g.read_cache = g.cache.clone();
-        g.read_cache_ts = g.cache_ts.clone();
         g.period_stats_memo.clear();
+        g.cost_report_memo.clear();
         g.live_rate_memo = None;
+        g.dash_period_stats = None;
     }
 
     async fn rebuild_dash_period_stats(self: &Arc<Self>) {
@@ -1280,6 +1314,7 @@ impl AppState {
         let (events, ts) = self.ensure_cache_sorted().await;
         let tz = configured_time_zone();
         let now = now_ms();
+        let day_start = start_of_day_whole_sec(Some(&tz), now);
         let source = events.clone();
         let computed = tokio::task::spawn_blocking(move || {
             let mut bounds: HashMap<DashPeriodKey, Option<f64>> = HashMap::new();
@@ -1302,6 +1337,8 @@ impl AppState {
                 let mut g = self.inner.lock();
                 if Arc::ptr_eq(&g.cache, &events) {
                     g.dash_period_stats = Some(Arc::new(stats));
+                    g.dash_period_built_at = now;
+                    g.dash_period_day_start = day_start;
                 }
             }
             Err(err) => {
@@ -1347,6 +1384,9 @@ impl AppState {
     }
 
     fn schedule_save_scan_cache(self: &Arc<Self>, full: bool) {
+        if self.cache_load_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let mut g = self.inner.lock();
         if full {
             g.pending_save_full = true;
@@ -1483,7 +1523,19 @@ impl AppState {
         // promise below has been stored, so `scan_promise = None` always wins.
         let fut = spawn_shared(
             &self.handle,
-            async move { this.run_scan(full, prev).await },
+            async move {
+                let secs = if full { FULL_SCAN_DEADLINE_SECS } else { LIGHT_SCAN_DEADLINE_SECS };
+                // On timeout the scan future is dropped: ScanGuard resets
+                // `scanning` / `scan_promise`, so the next tick can rescan.
+                match tokio::time::timeout(Duration::from_secs(secs), this.clone().run_scan(full, prev)).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        swarn(&format!("[tokenlab] scan exceeded {secs}s deadline; aborted (a parser is likely hung)"));
+                        this.bump_scan("error");
+                        Err(format!("scan timed out after {secs}s"))
+                    }
+                }
+            },
             Err("scan task panicked".to_string()),
         );
         g.scan_promise = Some(fut.clone());
@@ -1607,8 +1659,13 @@ impl AppState {
                 light_log(&format!("[tokenlab] light tick {tick_ms}ms unchanged events={len} {stats}"));
                 return Ok(len);
             }
-            let cache_ts = self.inner.lock().cache_ts.clone();
-            let source = prev.clone();
+            // Read-modify-write under the publish lock, from the CURRENT cache
+            // (a restore may have replaced it since the scan started).
+            let _publish = self.publish_lock.lock().await;
+            let (source, cache_ts) = {
+                let g = self.inner.lock();
+                (g.cache.clone(), g.cache_ts.clone())
+            };
             let (events, ts) = tokio::task::spawn_blocking(move || {
                 apply_periodic_light_delta(&source, cache_ts.as_deref().map(|v| v.as_slice()), &fresh)
             })
@@ -1617,6 +1674,7 @@ impl AppState {
             let applied_len = events.len();
             crate::util::phase("light: delta applied");
             self.set_cache(events, true, Some(ts)).await;
+            drop(_publish);
             crate::util::phase("light: set_cache done");
             self.bump_scan("complete");
             self.schedule_save_scan_cache(false);
@@ -1657,6 +1715,7 @@ impl AppState {
         // the thinner parser result until the next restart.
         let existing = load_scan_cache_main_only().await;
         if !existing.is_empty() {
+            let _publish = self.publish_lock.lock().await;
             let current = self.inner.lock().cache.clone();
             let reconciled = tokio::task::spawn_blocking(move || {
                 let merged = reconcile_scan_cache_high_water_owned(existing, (*current).clone());
@@ -1799,37 +1858,42 @@ impl AppState {
             };
             let prev_len = lazy_n.unwrap_or(prev_list.len());
             let keep_prev = (error.is_some() && n_new == 0) || (n_new == 0 && prev_len > 0);
-            let mut codex_paths: Vec<String> = Vec::new();
-            let mut grok_sessions: HashSet<String> = HashSet::new();
-            let (store, kept) = if keep_prev {
-                // Timeout/crash with nothing parsed, or an empty re-parse over
-                // existing data: keep previous (never wipe).
-                let kept = prev_len;
-                (if existed { Some(prev_list) } else { None }, if existed { kept } else { n_new })
-            } else {
-                if agent_name == "codex" {
-                    for e in &events {
-                        let source = usage_source_key(&e.source_path);
-                        if !source.is_empty() {
-                            codex_paths.push(source);
-                        }
-                    }
-                }
-                let list = if error.is_none() && n_new > 0 {
-                    events
+            // The merge clones up to the whole previous list: run it where it
+            // cannot starve the few async workers (HTTP, SSE, liveness tick).
+            let (store, kept, codex_paths, grok_sessions) = run_blocking_in_place(|| {
+                let mut codex_paths: Vec<String> = Vec::new();
+                let mut grok_sessions: HashSet<String> = HashSet::new();
+                let (store, kept) = if keep_prev {
+                    // Timeout/crash with nothing parsed, or an empty re-parse over
+                    // existing data: keep previous (never wipe).
+                    let kept = prev_len;
+                    (if existed { Some(prev_list) } else { None }, if existed { kept } else { n_new })
                 } else {
-                    if lazy_n.is_some() {
-                        if let Some(src) = &prev_src {
-                            prev_list = src.iter().filter(|e| e.agent.as_str() == agent_name).cloned().collect();
+                    if agent_name == "codex" {
+                        for e in &events {
+                            let source = usage_source_key(&e.source_path);
+                            if !source.is_empty() {
+                                codex_paths.push(source);
+                            }
                         }
                     }
-                    let (merged, sessions) = merge_agent_scan_light(events, prev_list);
-                    grok_sessions = sessions;
-                    merged
+                    let list = if error.is_none() && n_new > 0 {
+                        events
+                    } else {
+                        if lazy_n.is_some() {
+                            if let Some(src) = &prev_src {
+                                prev_list = src.iter().filter(|e| e.agent.as_str() == agent_name).cloned().collect();
+                            }
+                        }
+                        let (merged, sessions) = merge_agent_scan_light(events, prev_list);
+                        grok_sessions = sessions;
+                        merged
+                    };
+                    let kept = list.len();
+                    (Some(list), kept)
                 };
-                let kept = list.len();
-                (Some(list), kept)
-            };
+                (store, kept, codex_paths, grok_sessions)
+            });
             let now = now_ms();
             {
                 let mut l = local.lock();
@@ -1899,6 +1963,10 @@ impl AppState {
                 l.grok_replaced_sessions.clone(),
             )
         };
+        // Imported rows are read under the publish lock so a concurrent restore
+        // either finished before (its rows are included) or runs after (and
+        // merges onto what we publish).
+        let _publish = self.publish_lock.lock().await;
         let imported = self.inner.lock().imported_events.clone();
         let source = prev.clone();
         let (events, ts) = tokio::task::spawn_blocking(move || {
@@ -1940,6 +2008,24 @@ impl AppState {
                 slog(&format!("[tokenlab] recent light scan failed: {err}"));
             }
         });
+    }
+}
+
+/// `start_of_day_in_time_zone` with `now` floored to whole seconds. For IANA
+/// zones the helper's UTC offset is derived from second-truncated wall time, so
+/// a sub-second `now` skews the result by `now % 1000` ms and makes two calls
+/// in the same day disagree (breaking the precomputed-period freshness check).
+fn start_of_day_whole_sec(tz: Option<&str>, now: f64) -> f64 {
+    start_of_day_in_time_zone(tz, (now / 1000.0).floor() * 1000.0)
+}
+
+/// Run CPU-heavy synchronous work from async context without stalling the
+/// runtime: `block_in_place` hands this worker's queue to another thread. On a
+/// current-thread runtime (tests) it simply runs inline.
+fn run_blocking_in_place<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
@@ -2039,7 +2125,15 @@ fn parse_ubuntu_additional_roots(value: &Value) -> Option<HashMap<AgentId, Addit
 
 /// `scripts/<name>` next to the checkout / installer (see the TS
 /// `resolveSyncScript`): `../../scripts`, `../../../scripts`, cwd.
+fn mirror_scripts_enabled() -> bool {
+    std::env::var("TOKENLAB_MIRROR_SCRIPTS").ok().as_deref() == Some("1")
+}
+
 fn resolve_script(name: &str) -> Option<PathBuf> {
+    // Running python scripts found next to the exe or in the cwd is opt-in only.
+    if !mirror_scripts_enabled() {
+        return None;
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -2282,7 +2376,13 @@ impl AppState {
         let this = self.clone();
         let fut = spawn_shared(
             &self.handle,
-            async move { this.manual_scan_body().await },
+            async move {
+                // ManualGuard (inside the body) clears the promise when dropped.
+                match tokio::time::timeout(Duration::from_secs(MANUAL_SCAN_DEADLINE_SECS), this.manual_scan_body()).await {
+                    Ok(r) => r,
+                    Err(_) => Err(format!("manual scan timed out after {MANUAL_SCAN_DEADLINE_SECS}s")),
+                }
+            },
             Err("manual scan task panicked".to_string()),
         );
         g.manual_full_scan_promise = Some(fut.clone());
@@ -2369,7 +2469,7 @@ use axum::body::Bytes;
 use axum::extract::{Request, State};
 use futures::StreamExt;
 use std::cmp::Ordering;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 
 /// The TS `json()` helper: compact body, `no-store`, explicit length.
 fn json_res(status: u16, body: &Value) -> Response {
@@ -2401,21 +2501,222 @@ fn error_json(status: u16, code: &str, message: &str) -> Response {
     json_res(status, &json!({ "error": { "code": code, "message": message } }))
 }
 
-/// `readJsonBody`: trimmed UTF-8; empty / invalid / non-object gives `{}`.
-async fn read_json_body(body: Body) -> Map<String, Value> {
-    let bytes = match axum::body::to_bytes(body, 512 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return Map::new(),
+/// Body limit for config / pricing / gist requests.
+const SMALL_BODY_LIMIT: usize = 1024 * 1024;
+/// Body limit for backup restore (full rollup exports can be large).
+const RESTORE_BODY_LIMIT: usize = 128 * 1024 * 1024;
+
+/// Max concurrent SSE clients and per-client queued frames.
+const SSE_MAX_LISTENERS: usize = 16;
+const SSE_QUEUE_CAP: usize = 256;
+
+/// Minimum spacing between forced OpenRouter refreshes; calls inside the window
+/// get the cached list (force = false) so a looping caller cannot hammer upstream.
+fn models_refresh_force() -> bool {
+    const MIN_INTERVAL_MS: f64 = 30_000.0;
+    static LAST: Lazy<Mutex<f64>> = Lazy::new(|| Mutex::new(0.0));
+    let now = now_ms();
+    let mut last = LAST.lock();
+    if now - *last >= MIN_INTERVAL_MS {
+        *last = now;
+        true
+    } else {
+        false
+    }
+}
+
+/// Maximum time to receive a request body (slow-loris / stalled uploads).
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Config as a JSON map with the GitHub token removed: `backup` is replaced by
+/// the public shape (gistId, gistUrl, lastBackupAt, hasGithubToken, autoDaily).
+/// Used by both GET and PUT /api/config.
+fn redacted_config_map(cfg: &XlabTokenConfig) -> Map<String, Value> {
+    let has_token = cfg
+        .backup
+        .as_ref()
+        .and_then(|b| b.github_token.as_deref())
+        .map_or(false, |t| !t.is_empty())
+        || env_nonempty("XLAB_GITHUB_TOKEN").is_some()
+        || env_nonempty("GITHUB_TOKEN").is_some();
+    let str_or_null = |v: Option<&String>| -> Value {
+        match v {
+            Some(s) if !s.is_empty() => Value::from(s.as_str()),
+            _ => Value::Null,
+        }
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let raw = js_trim(&text);
+    let b = cfg.backup.as_ref();
+    let backup = json!({
+        "gistId": str_or_null(b.and_then(|b| b.gist_id.as_ref())),
+        "gistUrl": str_or_null(b.and_then(|b| b.gist_url.as_ref())),
+        "lastBackupAt": str_or_null(b.and_then(|b| b.last_backup_at.as_ref())),
+        "hasGithubToken": has_token,
+        // Default on when unset.
+        "autoDaily": b.and_then(|b| b.auto_daily) != Some(false),
+    });
+    let mut map = config_to_map(cfg);
+    map.insert("backup".to_string(), backup);
+    map
+}
+
+/// Minimum sustained upload rate once the grace period has passed.
+const BODY_MIN_RATE_BPS: f64 = 16.0 * 1024.0;
+const BODY_RATE_GRACE: Duration = Duration::from_secs(10);
+
+/// Buffer a request body with a size cap, a total deadline, a per-chunk idle
+/// timeout and a minimum sustained rate (a trickling client cannot hold the
+/// restore gate for the full deadline).
+async fn read_body_limited(body: Body, limit: usize) -> Result<Vec<u8>, Response> {
+    use futures::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let started = std::time::Instant::now();
+    let timeout = || error_json(408, "BODY_TIMEOUT", "Timed out reading request body");
+    loop {
+        let remaining = BODY_READ_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(timeout());
+        }
+        let idle = remaining.min(Duration::from_secs(10));
+        match tokio::time::timeout(idle, stream.next()).await {
+            Err(_) => return Err(timeout()),
+            Ok(None) => return Ok(buf),
+            Ok(Some(Err(_))) => return Err(error_json(400, "INVALID_BODY", "Could not read request body")),
+            Ok(Some(Ok(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    return Err(error_json(413, "PAYLOAD_TOO_LARGE", "Request body too large"));
+                }
+                buf.extend_from_slice(&chunk);
+                let el = started.elapsed();
+                if el > BODY_RATE_GRACE && (buf.len() as f64) / el.as_secs_f64() < BODY_MIN_RATE_BPS {
+                    return Err(timeout());
+                }
+            }
+        }
+    }
+}
+
+/// `readJsonBody`: trimmed UTF-8; an empty body gives `{}`. Oversize bodies give
+/// 413 and unparsable / non-object bodies give 400 INVALID_JSON (never a silent `{}`).
+async fn read_json_body(body: Body, limit: usize) -> Result<Map<String, Value>, Response> {
+    let bytes = read_body_limited(body, limit).await?;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(t) => t,
+        Err(_) => return Err(error_json(400, "INVALID_JSON", "Body must be UTF-8 JSON")),
+    };
+    let raw = js_trim(text);
     if raw.is_empty() {
-        return Map::new();
+        return Ok(Map::new());
     }
     match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(m)) => m,
-        _ => Map::new(),
+        Ok(Value::Object(m)) => Ok(m),
+        _ => Err(error_json(400, "INVALID_JSON", "Body must be a JSON object")),
     }
+}
+
+/// Redact filesystem paths from a message before it reaches a client.
+fn client_safe_msg(msg: &str) -> String {
+    static RE_PATH: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?i)(?:[a-z]:[\\/]|\\\\|/(?:users|home|root|var|tmp|etc|opt)/)[^\s'"`<>|]*"#).unwrap()
+    });
+    let m = RE_PATH.replace_all(msg, "<path>");
+    m.chars().take(300).collect()
+}
+
+/// Log an internal failure in full and return a generic 500 with an error id.
+fn internal_error(code: &str, detail: &str) -> Response {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = format!("{:x}-{:x}", now_ms() as u64, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    swarn(&format!("[tokenlab] {code} (error id {id}): {detail}"));
+    error_json(500, code, &format!("Internal error (id {id}); see the TokenLab log"))
+}
+
+/// Cross-site / DNS-rebinding guard, applied to every request. `port` is the
+/// bound port (0 = unknown, port not compared). `loopback` is whether we are
+/// bound to a loopback address (Host/Origin are only pinned in that case).
+fn request_guard(headers: &axum::http::HeaderMap, method: &str, path: &str, port: u16, loopback: bool) -> Option<Response> {
+    if !loopback {
+        return None;
+    }
+    fn host_ok(authority: &str, port: u16) -> bool {
+        let a = authority.trim().to_ascii_lowercase();
+        let (h, p) = if let Some(rest) = a.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, tail)) => (format!("[{h}]"), tail.strip_prefix(':').map(str::to_string)),
+                None => return false,
+            }
+        } else {
+            match a.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), Some(p.to_string())),
+                None => (a.clone(), None),
+            }
+        };
+        if !matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+            return false;
+        }
+        match p {
+            Some(p) => port == 0 || p.parse::<u16>().ok() == Some(port),
+            None => port == 0 || port == 80,
+        }
+    }
+    let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok());
+    match host {
+        Some(h) if host_ok(h, port) => {}
+        _ => return Some(error_json(403, "FORBIDDEN_HOST", "Host not allowed")),
+    }
+    // Mutating requests and every /api/* read are pinned to our own origin:
+    // a hostile page must not be able to trigger heavy GETs (backup, events,
+    // stats) or flood the SSE listener cap via <img>/no-cors fetch.
+    let mutating = !matches!(method, "GET" | "HEAD") || path.starts_with("/api/") || path == "/api";
+    let origin = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
+    if let Some(o) = origin {
+        let ok = o
+            .strip_prefix("http://")
+            .map_or(false, |a| host_ok(a, port));
+        if mutating && !ok {
+            return Some(error_json(403, "FORBIDDEN_ORIGIN", "Cross-origin request blocked"));
+        }
+    }
+    if mutating {
+        if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if !matches!(site, "same-origin" | "none") {
+                return Some(error_json(403, "FORBIDDEN_ORIGIN", "Cross-site request blocked"));
+            }
+        }
+    }
+    // Bodies must be declared JSON: this also rules out CORS "simple" requests
+    // (text/plain, form posts) that skip the preflight.
+    if matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") {
+        let has_body = headers
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .map_or(headers.contains_key(axum::http::header::TRANSFER_ENCODING), |v| v.trim() != "0");
+        if has_body {
+            let ct = headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let mime = ct.split(';').next().unwrap_or("").trim();
+            if mime != "application/json" {
+                return Some(error_json(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"));
+            }
+        }
+    }
+    None
+}
+
+/// Defensive headers for every response. The embedded pages use inline scripts
+/// and style attributes (Astro build), so those are allowed; everything else is
+/// same-origin, plus remote provider icons on the Pricing page.
+fn add_security_headers(res: &mut Response) {
+    const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';         img-src 'self' data: https://openrouter.ai https://*.gstatic.com; connect-src 'self';         object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+    let h = res.headers_mut();
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
 }
 
 /// JS truthiness of a JSON value.
@@ -2593,7 +2894,10 @@ static RE_9ROUTER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^9router-").unwra
 
 /// `/assets/*` and `/_astro/*`.
 fn serve_asset(headers: &HeaderMap, prefix: &str, raw_rest: &str) -> Result<Response, String> {
-    let rel = decode_uri_component(raw_rest)?.replace('\\', "/");
+    let rel = match decode_uri_component(raw_rest) {
+        Ok(r) => r.replace('\\', "/"),
+        Err(_) => return Ok(error_json(400, "BAD_PATH", "Invalid asset path")),
+    };
     if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || !RE_ASSET_PATH.is_match(&rel) {
         return Ok(error_json(400, "BAD_PATH", "Invalid asset path"));
     }
@@ -2614,12 +2918,20 @@ fn serve_asset(headers: &HeaderMap, prefix: &str, raw_rest: &str) -> Result<Resp
 // ---------------------------------------------------------------------------
 
 async fn fallback_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let fut = state.handle_request(req);
-    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-        Ok(Ok(res)) => res,
-        Ok(Err(msg)) => error_json(500, "INTERNAL", &msg),
-        Err(panic) => error_json(500, "INTERNAL", &panic_message(&panic)),
-    }
+    let mut res = if let Some(res) =
+        request_guard(req.headers(), req.method().as_str(), req.uri().path(), state.port, state.loopback_bound())
+    {
+        res
+    } else {
+        let fut = state.handle_request(req);
+        match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(Ok(res)) => res,
+            Ok(Err(msg)) => internal_error("INTERNAL", &msg),
+            Err(panic) => internal_error("INTERNAL", &panic_message(&panic)),
+        }
+    };
+    add_security_headers(&mut res);
+    res
 }
 
 impl AppState {
@@ -2629,6 +2941,16 @@ impl AppState {
         let path = parts.uri.path().to_string();
         let q = Query::parse(parts.uri.query());
         let no_ui = self.no_ui;
+
+        // Period bounds are ASCII (`7d`, `today`, ISO dates); reject anything
+        // else up front instead of letting the date parser see it.
+        for key in ["since", "until"] {
+            if let Some(v) = q.get(key) {
+                if !v.is_ascii() || v.len() > 64 {
+                    return Ok(error_json(400, "INVALID_QUERY", &format!("{key} must be a short ASCII value")));
+                }
+            }
+        }
 
         if path.starts_with("/api/") && path != "/api/health" && !*self.ready.borrow() {
             let mut rx = self.ready.subscribe();
@@ -2653,12 +2975,12 @@ impl AppState {
             }
             ("POST", "/api/scan") => self.route_scan(&q).await,
             ("GET", "/api/pricing") => self.route_pricing_get(&q).await,
-            ("POST", "/api/models/refresh") => match fetch_open_router_models(true).await {
+            ("POST", "/api/models/refresh") => match fetch_open_router_models(models_refresh_force()).await {
                 Ok(models) => Ok(json_res(
                     200,
                     &json!({ "ok": true, "count": models.len(), "fetchedAt": jn(get_open_router_fetched_at()) }),
                 )),
-                Err(err) => Ok(error_json(502, "OPENROUTER_FETCH", &err.to_string())),
+                Err(err) => Ok(error_json(502, "OPENROUTER_FETCH", &client_safe_msg(&err.to_string()))),
             },
             ("GET", "/api/pricing/stream") => Ok(self.route_pricing_stream()),
             ("PUT", "/api/pricing") => self.route_pricing_put(body).await,
@@ -2719,7 +3041,7 @@ impl AppState {
         };
         let timezone = configured_time_zone();
         let now = now_ms();
-        let today_start = to_iso_string(start_of_day_in_time_zone(Some(&timezone), now))
+        let today_start = to_iso_string(start_of_day_whole_sec(Some(&timezone), now))
             .ok_or_else(|| "Invalid time value".to_string())?;
         let detected: Vec<&str> = agents.iter().filter(|a| a.detected).map(|a| a.id.as_str()).collect();
         let g = self.inner.lock();
@@ -2779,9 +3101,11 @@ impl AppState {
             (g.scan_revision, g.pricing_revision)
         };
         let memo_key = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             scan_revision,
             pricing_revision,
+            (now_ms() / DASH_INDEX_MAX_AGE_MS).floor(),
+            configured_time_zone(),
             since.as_deref().unwrap_or(""),
             until.as_deref().unwrap_or(""),
             group_by.as_str(),
@@ -2802,7 +3126,31 @@ impl AppState {
                         self.rebuild_dash_period_stats().await;
                     }
                 }
-                let pre_all = self.inner.lock().dash_period_stats.clone();
+                // The index windows are `now`-relative: past its max age (or a
+                // local-day rollover) it is not used; refresh it in the
+                // background and answer exactly from the sorted cache meanwhile.
+                let pre_all = {
+                    let (idx, built_at, day_start) = {
+                        let g = self.inner.lock();
+                        (g.dash_period_stats.clone(), g.dash_period_built_at, g.dash_period_day_start)
+                    };
+                    match idx {
+                        Some(_) if pk.is_some() => {
+                            let now = now_ms();
+                            let tz = configured_time_zone();
+                            let fresh = now - built_at < DASH_INDEX_MAX_AGE_MS
+                                && start_of_day_whole_sec(Some(&tz), now) == day_start;
+                            if fresh {
+                                idx
+                            } else {
+                                let this = self.clone();
+                                self.handle.spawn(async move { this.rebuild_dash_period_stats().await });
+                                None
+                            }
+                        }
+                        other => other,
+                    }
+                };
                 let fast: Option<Map<String, Value>> = match (pk, pre_all.as_ref()) {
                     (Some(k), Some(all)) => match all.get(&k) {
                         Some(pre) => {
@@ -3460,6 +3808,84 @@ fn build_pricing_catalog(
     rows
 }
 
+/// Upper bound for a per-1M-token rate (USD); anything larger is a typo or abuse.
+const MAX_RATE_PER_1M: f64 = 100_000.0;
+
+fn rate_in_range(n: f64) -> bool {
+    n.is_finite() && (0.0..=MAX_RATE_PER_1M).contains(&n)
+}
+
+/// Validate the user-controlled blocks of a `PUT /api/config` body. `Err` is a
+/// client-safe message for a 400.
+fn validate_config_body(body: &Map<String, Value>) -> Result<(), String> {
+    if let Some(v) = body.get("timezone") {
+        if let Value::String(s) = v {
+            let t = js_trim(s);
+            if t.len() > 64 || t.chars().any(|c| c.is_control()) {
+                return Err("timezone is invalid".into());
+            }
+        } else if !v.is_null() {
+            return Err("timezone must be a string".into());
+        }
+    }
+    if let Some(v) = body.get("pricing") {
+        let Value::Object(p) = v else { return Err("pricing must be an object".into()) };
+        match p.get("customRates") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(m)) => {
+                if m.len() > 5000 {
+                    return Err("too many custom rates".into());
+                }
+                for (k, e) in m {
+                    if k.len() > 200 {
+                        return Err("custom rate model name too long".into());
+                    }
+                    let Value::Object(o) = e else { return Err(format!("custom rate for {} must be an object", client_safe_msg(k))) };
+                    for f in ["inputPer1M", "outputPer1M", "cacheReadPer1M", "cacheWritePer1M"] {
+                        match o.get(f) {
+                            None | Some(Value::Null) => {}
+                            Some(Value::Number(n)) if n.as_f64().map_or(false, rate_in_range) => {}
+                            _ => return Err(format!("{f} must be a number between 0 and {MAX_RATE_PER_1M}")),
+                        }
+                    }
+                }
+            }
+            Some(_) => return Err("customRates must be an object".into()),
+        }
+    }
+    if let Some(v) = body.get("scan") {
+        let Value::Object(sc) = v else { return Err("scan must be an object".into()) };
+        for (k, v) in sc {
+            match k.as_str() {
+                "intervalMinutes" | "fullIntervalMinutes" => match v.as_f64() {
+                    Some(n) if n.is_finite() && (1.0..=1440.0).contains(&n) => {}
+                    _ => return Err(format!("scan.{k} must be a number between 1 and 1440")),
+                },
+                "periodicEnabled" => {
+                    if !v.is_boolean() {
+                        return Err("scan.periodicEnabled must be a boolean".into());
+                    }
+                }
+                _ => return Err(format!("scan.{} is not a known setting", client_safe_msg(k))),
+            }
+        }
+    }
+    if let Some(v) = body.get("rateLimit") {
+        let Value::Object(rl) = v else { return Err("rateLimit must be an object".into()) };
+        if let Some(f) = rl.get("flag") {
+            let Value::Object(f) = f else { return Err("rateLimit.flag must be an object".into()) };
+            for (k, v) in f {
+                if let Some(n) = v.as_f64() {
+                    if !n.is_finite() || !(0.0..=1.0e6).contains(&n) {
+                        return Err(format!("rateLimit.flag.{} is out of range", client_safe_msg(k)));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `PUT /api/pricing` body to normalized custom rates.
 fn parse_rate_entries(rates_in: &Value) -> IndexMap<String, ModelRate> {
     let entries: Vec<(String, &Value)> = match rates_in {
@@ -3480,7 +3906,7 @@ fn parse_rate_entries(rates_in: &Value) -> IndexMap<String, ModelRate> {
         let num = |k: &str| o.get(k).map(js_number_of_value).unwrap_or(f64::NAN);
         let input = num("inputPer1M");
         let output = num("outputPer1M");
-        if !input.is_finite() || !output.is_finite() {
+        if !rate_in_range(input) || !rate_in_range(output) {
             continue;
         }
         let opt = |k: &str| -> Option<f64> {
@@ -3488,7 +3914,7 @@ fn parse_rate_entries(rates_in: &Value) -> IndexMap<String, ModelRate> {
                 None | Some(Value::Null) => None,
                 Some(v) => {
                     let n = js_number_of_value(v);
-                    if n.is_finite() {
+                    if rate_in_range(n) {
                         Some(n)
                     } else {
                         None
@@ -3545,10 +3971,17 @@ fn next_rate_limit(prev: Option<&Value>, body_rate: Option<&Value>) -> Option<Va
     if let (Some(bf), Some(f)) = (body_flag, flag.as_mut()) {
         // Only finite numbers are adopted; a half-typed field must not save NaN.
         for key in ["spanHours", "activeHours", "continuousGapSeconds", "maxIdleHours", "automatedGapShare"] {
-            if let Some(Value::Number(n)) = bf.get(key) {
-                if let Some(x) = n.as_f64().filter(|x| x.is_finite()) {
-                    f.insert(key.to_string(), jn(x));
+            match bf.get(key) {
+                Some(Value::Number(n)) => {
+                    if let Some(x) = n.as_f64().filter(|x| x.is_finite()) {
+                        f.insert(key.to_string(), jn(x));
+                    }
                 }
+                // An emptied UI field sends null: clear the threshold.
+                Some(Value::Null) => {
+                    f.remove(key);
+                }
+                _ => {}
             }
         }
     }
@@ -3643,7 +4076,7 @@ impl AppState {
     // ----- GET /api/pricing/stream (SSE) ----------------------------------
 
     fn route_pricing_stream(self: &Arc<Self>) -> Response {
-        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let (tx, rx) = mpsc::channel::<Arc<str>>(SSE_QUEUE_CAP);
         {
             let mut g = self.inner.lock();
             let hello = json!({
@@ -3655,7 +4088,14 @@ impl AppState {
                 "updatedAt": jn(g.pricing_updated_at),
                 "eventCount": g.cache.len(),
             });
-            let _ = tx.send(format!("data: {}\n\n", serde_json::to_string(&hello).unwrap_or_else(|_| "null".into())));
+            let _ = tx.try_send(Arc::from(format!(
+                "data: {}\n\n",
+                serde_json::to_string(&hello).unwrap_or_else(|_| "null".into())
+            )));
+            // Cap concurrent listeners: evict the oldest (dropping its sender ends its stream).
+            while g.listeners.len() >= SSE_MAX_LISTENERS {
+                g.listeners.remove(0);
+            }
             g.listeners.push(tx.clone());
         }
 
@@ -3676,7 +4116,12 @@ impl AppState {
                             }
                         }
                         _ = interval.tick() => {
-                            if tx.send(format!(": ping {}\n\n", now_ms() as i64)).is_err() {
+                            // Evicted / dropped from the registry: end the stream.
+                            if !state.inner.lock().listeners.iter().any(|l| l.same_channel(&tx)) {
+                                break;
+                            }
+                            // Full queue = stalled client; closed = gone. Either way drop it.
+                            if tx.try_send(Arc::from(format!(": ping {}\n\n", now_ms() as i64))).is_err() {
                                 break;
                             }
                         }
@@ -3686,7 +4131,7 @@ impl AppState {
             state.inner.lock().listeners.retain(|l| !l.same_channel(&tx));
         });
 
-        let stream = UnboundedReceiverStream::new(rx).map(|s| Ok::<Bytes, Infallible>(Bytes::from(s)));
+        let stream = ReceiverStream::new(rx).map(|s| Ok::<Bytes, Infallible>(Bytes::copy_from_slice(s.as_bytes())));
         let mut res = Response::new(Body::from_stream(stream));
         *res.status_mut() = StatusCode::OK;
         let h = res.headers_mut();
@@ -3699,7 +4144,10 @@ impl AppState {
     // ----- PUT /api/pricing ------------------------------------------------
 
     async fn route_pricing_put(self: &Arc<Self>, body: Body) -> Result<Response, String> {
-        let body = read_json_body(body).await;
+        let body = match read_json_body(body, SMALL_BODY_LIMIT).await {
+            Ok(b) => b,
+            Err(res) => return Ok(res),
+        };
         let rates_in: Value = ["customRates", "rates"]
             .iter()
             .filter_map(|k| body.get(*k))
@@ -3755,32 +4203,8 @@ impl AppState {
 
     async fn route_config_get(self: &Arc<Self>) -> Result<Response, String> {
         let cfg = load_config().await;
-        // Never echo the full GitHub token to the browser.
-        let has_token = cfg
-            .backup
-            .as_ref()
-            .and_then(|b| b.github_token.as_deref())
-            .map_or(false, |t| !t.is_empty())
-            || env_nonempty("XLAB_GITHUB_TOKEN").is_some()
-            || env_nonempty("GITHUB_TOKEN").is_some();
-        let str_or_null = |v: Option<&String>| -> Value {
-            match v {
-                Some(s) if !s.is_empty() => Value::from(s.as_str()),
-                _ => Value::Null,
-            }
-        };
-        let b = cfg.backup.as_ref();
-        let backup = json!({
-            "gistId": str_or_null(b.and_then(|b| b.gist_id.as_ref())),
-            "gistUrl": str_or_null(b.and_then(|b| b.gist_url.as_ref())),
-            "lastBackupAt": str_or_null(b.and_then(|b| b.last_backup_at.as_ref())),
-            "hasGithubToken": has_token,
-            // Default on when unset.
-            "autoDaily": b.and_then(|b| b.auto_daily) != Some(false),
-        });
-        let mut map = config_to_map(&cfg);
+        let mut map = redacted_config_map(&cfg);
         map.insert("configPath".to_string(), Value::from(config_path()));
-        map.insert("backup".to_string(), backup);
         Ok(json_res(200, &Value::Object(map)))
     }
 
@@ -3805,19 +4229,28 @@ impl AppState {
             Ok(b) => b,
             Err(e) => {
                 let msg = if e.is_panic() { panic_message(&e.into_panic()) } else { e.to_string() };
-                return Ok(error_json(500, "BACKUP_FAILED", &msg));
+                return Ok(internal_error("BACKUP_FAILED", &msg));
             }
         };
         match json_ser(200, backup).await {
             Ok(res) => Ok(res),
-            Err(msg) => Ok(error_json(500, "BACKUP_FAILED", &msg)),
+            Err(msg) => Ok(internal_error("BACKUP_FAILED", &msg)),
         }
     }
 
     // ----- POST /api/backup/gist ------------------------------------------
 
     async fn route_backup_gist(self: &Arc<Self>, body: Body) -> Result<Response, String> {
-        let body = read_json_body(body).await;
+        let body = match read_json_body(body, SMALL_BODY_LIMIT).await {
+            Ok(b) => b,
+            Err(res) => return Ok(res),
+        };
+        // Reject overlapping uploads up front (before cloning the whole cache).
+        static GIST_GATE: Lazy<tokio::sync::Semaphore> = Lazy::new(|| tokio::sync::Semaphore::new(1));
+        let _permit = match GIST_GATE.try_acquire() {
+            Ok(p) => p,
+            Err(_) => return Ok(error_json(429, "GIST_BUSY", "A Gist backup is already running")),
+        };
         let cache = self.inner.lock().cache.clone();
         let event_count = cache.len();
         let as_string = |k: &str| -> Option<String> {
@@ -3833,7 +4266,8 @@ impl AppState {
         let opts = UploadOpts {
             token: as_string("token"),
             gist_id: as_string("gistId"),
-            public: Some(is_true("public")),
+            // Never publish usage data publicly through the HTTP API.
+            public: Some(false),
             event_count_hint: Some(event_count as f64),
             save_token: is_true("saveToken"),
             // Period stats: by model + by agent for Today/24h/7D/30D/All.
@@ -3841,7 +4275,10 @@ impl AppState {
         };
         let result = match upload_backup_to_gist(opts).await {
             Ok(r) => r,
-            Err(e) => return Ok(error_json(400, "GIST_BACKUP_FAILED", &e.to_string())),
+            Err(e) => {
+                swarn(&format!("[tokenlab] gist backup failed: {e}"));
+                return Ok(error_json(400, "GIST_BACKUP_FAILED", &client_safe_msg(&e.to_string())));
+            }
         };
         let b = &result.backup;
         let meta = b.meta.as_ref();
@@ -3886,18 +4323,35 @@ impl AppState {
     // ----- POST /api/backup/restore ---------------------------------------
 
     async fn route_backup_restore(self: &Arc<Self>, body: Body) -> Result<Response, String> {
-        let body = read_json_body(body).await;
-        let payload: Value = match body.get("backup") {
-            Some(v @ (Value::Object(_) | Value::Array(_))) => v.clone(),
-            _ => Value::Object(body.clone()),
+        // One restore at a time: each buffers a very large body plus its parsed tree.
+        static RESTORE_GATE: Lazy<tokio::sync::Semaphore> = Lazy::new(|| tokio::sync::Semaphore::new(1));
+        let _permit = match RESTORE_GATE.try_acquire() {
+            Ok(p) => p,
+            Err(_) => return Ok(error_json(429, "RESTORE_BUSY", "A restore is already in progress")),
         };
-        let outcome: Result<Value, String> = async {
-            let result = restore_backup(&payload).await.map_err(|e| e.to_string())?;
+        let mut body = match read_json_body(body, RESTORE_BODY_LIMIT).await {
+            Ok(b) => b,
+            Err(res) => return Ok(res),
+        };
+        // Move the payload out instead of deep-cloning it.
+        let payload: Value = match body.remove("backup") {
+            Some(v @ (Value::Object(_) | Value::Array(_))) => v,
+            Some(other) => {
+                body.insert("backup".to_string(), other);
+                Value::Object(body)
+            }
+            None => Value::Object(body),
+        };
+        let outcome: Result<Value, String> = async move {
+            let mut result = restore_backup(&payload).await.map_err(|e| e.to_string())?;
+            // Free the parsed JSON tree before the merge allocations.
+            drop(payload);
             let prefer_table = result.config.pricing.as_ref().and_then(|p| p.prefer_router_cost) == Some(false);
-            let restored_events: Vec<UsageEvent> = result.events.clone().unwrap_or_default();
+            let restored_events: Vec<UsageEvent> = result.events.take().unwrap_or_default();
             let events_restored = restored_events.len();
             // Restore usage: merge Gist rollups / full events into import + cache.
             if !restored_events.is_empty() {
+                let _publish = self.publish_lock.lock().await;
                 let current = self.inner.lock().imported_events.clone();
                 let imported: Vec<UsageEvent> = tokio::task::spawn_blocking(move || {
                     let a: &[UsageEvent] = &current;
@@ -3949,16 +4403,26 @@ impl AppState {
         .await;
         match outcome {
             Ok(v) => Ok(json_res(200, &v)),
-            Err(msg) => Ok(error_json(400, "RESTORE_FAILED", &msg)),
+            Err(msg) => {
+                swarn(&format!("[tokenlab] restore failed: {msg}"));
+                Ok(error_json(400, "RESTORE_FAILED", &client_safe_msg(&msg)))
+            }
         }
     }
 
     // ----- PUT /api/config -------------------------------------------------
 
     async fn route_config_put(self: &Arc<Self>, body: Body) -> Result<Response, String> {
-        let body = read_json_body(body).await;
-        let prev = load_config().await;
-        let prev_map = config_to_map(&prev);
+        let body = match read_json_body(body, SMALL_BODY_LIMIT).await {
+            Ok(b) => b,
+            Err(res) => return Ok(res),
+        };
+        if let Err(msg) = validate_config_body(&body) {
+            return Ok(error_json(400, "INVALID_CONFIG", &msg));
+        }
+        // Load-merge-save under the config write lock (no lost updates).
+        let next = update_config(|prev| {
+        let prev_map = config_to_map(prev);
 
         let body_pricing = json_obj_or_empty(body.get("pricing"));
         let body_tz = match body.get("timezone") {
@@ -4020,8 +4484,12 @@ impl AppState {
             cfg_map.insert("rateLimit".to_string(), r);
         }
         cfg_map.insert("backup".to_string(), Value::Object(backup));
-        let next_cfg: XlabTokenConfig = config_from_value(Value::Object(cfg_map)).map_err(|e| e.to_string())?;
-        let next = save_config(&next_cfg).await.map_err(|e| e.to_string())?;
+        let next_cfg: XlabTokenConfig =
+            config_from_value(Value::Object(cfg_map)).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        Ok(next_cfg)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
         // A cadence change must take effect now, not after the old window expires:
         // either clear the rate-limit so the next tick can scan, or mark the
@@ -4040,12 +4508,12 @@ impl AppState {
         self.bump_pricing("config");
 
         let today_tz = next.timezone.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "local".to_string());
-        let today_starts_at = to_iso_string(start_of_day_in_time_zone(Some(&today_tz), now_ms()))
+        let today_starts_at = to_iso_string(start_of_day_whole_sec(Some(&today_tz), now_ms()))
             .ok_or_else(|| "Invalid time value".to_string())?;
-        // Echoes `next.backup` as stored (the TS handler does the same).
+        // Same redaction as GET: the GitHub token is never echoed.
         let mut out = Map::new();
         out.insert("ok".to_string(), Value::Bool(true));
-        for (k, v) in config_to_map(&next) {
+        for (k, v) in redacted_config_map(&next) {
             out.insert(k, v);
         }
         out.insert("configPath".to_string(), Value::from(config_path()));
@@ -4238,7 +4706,9 @@ impl ServerHandle {
         // Timers first, then flush the scan cache in full mode (collapse + archive).
         self.state.stop_background();
         let events = self.state.inner.lock().cache.clone();
-        if let Err(err) = save_scan_cache(&events, SaveScanCacheOpts { mode: SaveMode::Full }).await {
+        if self.state.cache_load_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            swarn("[tokenlab] boot cache load failed earlier; skipping final save to protect on-disk data");
+        } else if let Err(err) = save_scan_cache(&events, SaveScanCacheOpts { mode: SaveMode::Full }).await {
             swarn(&format!("[tokenlab] final scan cache save failed: {err}"));
         }
         if let Some(tx) = self.stop_tx.take() {
@@ -4328,6 +4798,16 @@ pub async fn start_server(opts: ServerOptions) -> anyhow::Result<ServerHandle> {
         crate::util::phase("scan cache loaded (parse+collapse)");
         let imported_len = imported.len();
         let disk_len = disk.len();
+        // An empty load with a non-trivial main file on disk means the load failed
+        // (corrupt / unreadable), not that there is no history: never overwrite it.
+        if disk_len == 0 {
+            let main = crate::backup::scan_cache_path();
+            let main_size = tokio::fs::metadata(&main).await.map(|m| m.len()).unwrap_or(0);
+            if main_size > 64 {
+                swarn("[tokenlab] scan cache is on disk but loaded empty; scan cache saves disabled until restart");
+                state.cache_load_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         // Union import + disk, then collapse within machine scope: local clones
         // collapse while foreign-machine usage remains additive and day totals never
         // shrink.
@@ -4359,7 +4839,8 @@ pub async fn start_server(opts: ServerOptions) -> anyhow::Result<ServerHandle> {
         let (events, ts) = match merged {
             Ok(v) => v,
             Err(err) => {
-                swarn(&format!("[tokenlab] cache merge failed: {err}"));
+                swarn(&format!("[tokenlab] cache merge failed: {err}; scan cache saves disabled until restart"));
+                state.cache_load_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 state.ready.send_replace(true);
                 let _ = tx.send(());
                 return;
@@ -4523,6 +5004,111 @@ pub async fn start_server(opts: ServerOptions) -> anyhow::Result<ServerHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_config_never_contains_token() {
+        let mut cfg = crate::config::XlabTokenConfig::default();
+        let mut b = crate::config::BackupConfig::default();
+        b.github_token = Some("ghp_secret".to_string());
+        b.gist_id = Some("abc".to_string());
+        cfg.backup = Some(b);
+        let map = redacted_config_map(&cfg);
+        let text = serde_json::to_string(&Value::Object(map.clone())).unwrap();
+        assert!(!text.contains("ghp_secret"));
+        assert!(!text.contains("githubToken"));
+        assert_eq!(map["backup"]["hasGithubToken"], Value::Bool(true));
+        assert_eq!(map["backup"]["gistId"], Value::from("abc"));
+    }
+
+    fn hm(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn guard_blocks_rebinding_and_cross_site() {
+        let ok = hm(&[("host", "127.0.0.1:3737")]);
+        assert!(request_guard(&ok, "GET", "/api/x", 3737, true).is_none());
+        assert!(request_guard(&hm(&[("host", "localhost:3737")]), "GET", "/api/x", 3737, true).is_none());
+        assert!(request_guard(&hm(&[("host", "evil.com:3737")]), "GET", "/api/x", 3737, true).is_some());
+        assert!(request_guard(&hm(&[("host", "127.0.0.1:9999")]), "GET", "/api/x", 3737, true).is_some());
+        assert!(request_guard(&hm(&[]), "GET", "/api/x", 3737, true).is_some());
+        let evil = hm(&[("host", "127.0.0.1:3737"), ("origin", "https://evil.com")]);
+        assert!(request_guard(&evil, "POST", "/api/x", 3737, true).is_some());
+        let same = hm(&[("host", "127.0.0.1:3737"), ("origin", "http://127.0.0.1:3737")]);
+        assert!(request_guard(&same, "POST", "/api/x", 3737, true).is_none());
+        let cross = hm(&[("host", "127.0.0.1:3737"), ("sec-fetch-site", "cross-site")]);
+        assert!(request_guard(&cross, "POST", "/api/x", 3737, true).is_some());
+        assert!(request_guard(&evil, "POST", "/api/x", 3737, false).is_none());
+        // cross-site reads of /api/* are blocked, page navigations are not
+        assert!(request_guard(&cross, "GET", "/api/backup", 3737, true).is_some());
+        assert!(request_guard(&evil, "GET", "/api/stats", 3737, true).is_some());
+        assert!(request_guard(&cross, "GET", "/", 3737, true).is_none());
+        let none = hm(&[("host", "127.0.0.1:3737"), ("sec-fetch-site", "none")]);
+        assert!(request_guard(&none, "GET", "/api/stats", 3737, true).is_none());
+    }
+
+    #[test]
+    fn guard_requires_json_content_type_and_headers_added() {
+        let base = [("host", "127.0.0.1:3737"), ("content-length", "10")];
+        assert!(request_guard(&hm(&base), "PUT", "/api/config", 3737, true).is_some());
+        let text = hm(&[("host", "127.0.0.1:3737"), ("content-length", "10"), ("content-type", "text/plain")]);
+        assert!(request_guard(&text, "POST", "/api/backup/gist", 3737, true).is_some());
+        let json = hm(&[
+            ("host", "127.0.0.1:3737"),
+            ("content-length", "10"),
+            ("content-type", "Application/JSON; charset=utf-8"),
+        ]);
+        assert!(request_guard(&json, "PUT", "/api/config", 3737, true).is_none());
+        let empty = hm(&[("host", "127.0.0.1:3737"), ("content-length", "0")]);
+        assert!(request_guard(&empty, "POST", "/api/scan", 3737, true).is_none());
+        let mut res = Response::new(Body::empty());
+        add_security_headers(&mut res);
+        assert_eq!(res.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(res.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert!(res.headers().get("content-security-policy").unwrap().to_str().unwrap().contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn config_body_validation() {
+        let ok = |v: Value| validate_config_body(v.as_object().unwrap()).is_ok();
+        assert!(ok(json!({"scan": {"intervalMinutes": 5}, "timezone": "local"})));
+        assert!(!ok(json!({"scan": {"intervalMinutes": 0}})));
+        assert!(!ok(json!({"scan": {"evil": 1}})));
+        assert!(!ok(json!({"pricing": {"customRates": {"m": {"inputPer1M": -1, "outputPer1M": 1}}}})));
+        assert!(!ok(json!({"pricing": {"customRates": {"m": {"inputPer1M": 1e12, "outputPer1M": 1}}}})));
+        assert!(ok(json!({"pricing": {"customRates": {"m": {"inputPer1M": 1, "outputPer1M": 2}}}})));
+        let rates = parse_rate_entries(&json!({"a": {"inputPer1M": -1, "outputPer1M": 1}, "b": {"inputPer1M": 1, "outputPer1M": 2, "cacheReadPer1M": 1e9}}));
+        assert!(!rates.contains_key("a"));
+        assert!(rates["b"].cache_read_per_1m.is_none());
+    }
+
+    #[test]
+    fn bad_asset_escape_is_400_not_500() {
+        let h = HeaderMap::new();
+        for raw in ["%zz", "%ff", "bad%2"] {
+            let res = serve_asset(&h, "/assets", raw).expect("no internal error");
+            assert_eq!(res.status().as_u16(), 400, "{raw}");
+        }
+    }
+
+    #[test]
+    fn whole_second_day_start_is_stable_within_a_second() {
+        let now = 1_760_000_000_537.0;
+        let a = start_of_day_whole_sec(Some("Asia/Ho_Chi_Minh"), now);
+        let b = start_of_day_whole_sec(Some("Asia/Ho_Chi_Minh"), now + 400.0);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn client_msg_redacts_paths() {
+        let m = client_safe_msg(r"Access is denied: C:\Users\bob\AppData\x.json (os error 5)");
+        assert!(!m.contains("bob"), "{m}");
+        assert!(client_safe_msg("open /home/bob/x failed").contains("<path>"));
+    }
 
     #[test]
     fn query_parses_and_decodes() {

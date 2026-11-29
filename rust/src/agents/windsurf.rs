@@ -17,7 +17,7 @@
 //! Ref: https://github.com/dayearleo/windsurf-local-user-data-decryption
 
 use crate::agents::shared::env::{path_env, unique, vscode_global_storage};
-use crate::agents::shared::usage_fields::{extract_model, extract_timestamp, extract_token_buckets};
+use crate::agents::shared::usage_fields::{extract_model, extract_timestamp, extract_token_buckets, TokenBuckets};
 use crate::agents::{parse_fn, AgentModule};
 use crate::pricing::apply_pricing;
 use crate::types::{AgentId, UsageEvent};
@@ -177,7 +177,7 @@ async fn parse_json_artifacts(root: &str, seen: &mut HashSet<String>) -> Vec<Usa
                 _ => continue,
             };
             let usage = coalesce(r, &["usage", "tokenUsage", "token_usage", "credits", "token_count"], row);
-            let buckets = match extract_token_buckets(Some(usage)) {
+            let buckets = match extract_token_buckets(Some(usage)).map(TokenBuckets::net) {
                 Some(b) => b,
                 None => continue,
             };
@@ -291,7 +291,7 @@ fn has_any(s: &str, needles: &[&str]) -> bool {
 
 fn parse_windsurf_sqlite(db_path: &str) -> Vec<UsageEvent> {
     let mut events: Vec<UsageEvent> = Vec::new();
-    let conn = match rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    let conn = match super::shared::open_readonly(db_path) {
         Ok(c) => c,
         Err(_) => return events,
     };
@@ -315,7 +315,12 @@ fn parse_windsurf_sqlite_inner(
 
     // VS Code ItemTable key/value store
     if tables.iter().any(|t| t.to_lowercase() == "itemtable") {
-        let rows = query_all(conn, "SELECT key, value FROM ItemTable")?;
+        // Filter in SQL: state.vscdb can be hundreds of MB, so never materialise unrelated rows
+        // or multi-MB blobs. Same key words as the in-Rust filter below.
+        let rows = query_all(
+            conn,
+            "SELECT key, value FROM ItemTable WHERE (lower(key) LIKE '%usage%' OR lower(key) LIKE '%token%'              OR lower(key) LIKE '%cascade%' OR lower(key) LIKE '%chat%' OR lower(key) LIKE '%billing%'              OR lower(key) LIKE '%credit%' OR lower(key) LIKE '%model%') AND length(value) <= 8388608",
+        )?;
         let mut i: u64 = 0;
         for row in &rows {
             i += 1;
@@ -344,6 +349,10 @@ fn parse_windsurf_sqlite_inner(
         if table.to_lowercase().contains("sqlite_") {
             continue;
         }
+        // Already handled (key-filtered) above; a blind `SELECT *` would pull every blob.
+        if table.eq_ignore_ascii_case("itemtable") {
+            continue;
+        }
         // table variance: any failure skips just this table
         let _ = (|| -> Option<()> {
             let cols: Vec<String> =
@@ -366,7 +375,7 @@ fn parse_windsurf_sqlite_inner(
             for row in &sample {
                 i += 1;
                 let row_v = Value::Object(row.map.clone());
-                if let Some(buckets) = extract_token_buckets(Some(&row_v)) {
+                if let Some(buckets) = extract_token_buckets(Some(&row_v)).map(TokenBuckets::net) {
                     events.push(apply_pricing(UsageEvent {
                         id: stable_id(&[
                             "windsurf",
@@ -428,7 +437,7 @@ fn push_usage_from_unknown(events: &mut Vec<UsageEvent>, value: &Value, source_p
             _ => continue,
         };
         let usage = coalesce(r, &["usage", "tokenUsage", "token_usage"], c);
-        let buckets = match extract_token_buckets(Some(usage)) {
+        let buckets = match extract_token_buckets(Some(usage)).map(TokenBuckets::net) {
             Some(b) => b,
             None => continue,
         };
@@ -953,9 +962,9 @@ mod tests {
             .unwrap();
         }
         let events = parse_windsurf(vec![root.to_string_lossy().to_string()]).await.unwrap();
-        // ItemTable has key+value columns, so the key-filtered pass yields 1 row and the
-        // generic key/value pass then yields both rows (same as the TS, which double counts).
-        assert_eq!(events.len(), 3);
+        // ItemTable is read once through the key-filtered query ('chat.usage' matches,
+        // 'other' does not); the generic table pass skips it so rows are never double counted.
+        assert_eq!(events.len(), 1);
         assert_eq!(events[0].input_tokens, 7.0);
         assert_eq!(events[0].output_tokens, 3.0);
         assert!(events[0].id.to_str().len() == 24);

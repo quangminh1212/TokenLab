@@ -1,7 +1,6 @@
 .DS_Store
 node_modules
 installer/dist/
-package-lock.json
 *.tsbuildinfo
 .xlab-token/
 
@@ -46,15 +45,10 @@ self-host/
 .tmp-stats-*.json
 check_paths.mjs
 
-# Screenshots
+# Screenshots (UI assets under web/public are sources and must stay tracked)
 *.png
-!packages/frontend/public/**/*.png
-!src/server/assets/**/*.png
-!src/server/assets/**/*.jpg
-!src/server/assets/**/*.jpeg
-!src/server/assets/**/*.ico
-!installer/electron/assets/icon.png
-!installer/electron/assets/icon.ico
+!web/public/**/*.png
+!web/public/**/*.ico
 
 
 .npmrc
@@ -98,3 +92,22 @@ Desktop.ini
 .env
 .env.*
 !.env.example
+
+# Private / local-only: never publish (kept on disk, untracked)
+/scripts/
+/mcps/
+/terminals/
+/.backup-agentlab-commits/
+*.patch
+.claude/settings.local.json
+.claude/projects/
+.gist-restore-check.json
+_audit_*
+config.json
+scan-cache*.json
+scan-index.json
+imported-events.json
+*.snap
+*.pem
+*.key
+/tests/test_sync_ubuntu_usage.py

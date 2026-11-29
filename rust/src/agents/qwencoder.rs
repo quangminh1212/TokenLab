@@ -156,6 +156,11 @@ fn now_iso() -> String {
     to_iso_string(now_ms()).unwrap_or_default()
 }
 
+/// Stable fallback for rows without a timestamp: the file's mtime (not wall-clock now).
+fn file_or_now_iso(file: &str) -> String {
+    crate::agents::shared::usage_fields::file_mtime_iso(file).unwrap_or_else(now_iso)
+}
+
 /// `readText` + `JSON.parse`; `None` when missing/empty/invalid.
 async fn read_json(file: &str) -> Option<Value> {
     let text = read_text(file).await?;
@@ -392,7 +397,7 @@ fn models_from_root(file: &str, root: &Value) -> anyhow::Result<Vec<UsageEvent>>
 
     let ts = match extract_as_of(root)? {
         Some(t) => t,
-        None => now_iso(),
+        None => file_or_now_iso(file),
     };
     let mut events: Vec<UsageEvent> = Vec::new();
     for m in &list {
@@ -451,7 +456,7 @@ async fn parse_stats_api(file: &str) -> anyhow::Result<Vec<UsageEvent>> {
     let reqs = n_of(root, &["requests", "requestCount", "total_requests", "success_requests"]);
     let ts = match extract_as_of(root)? {
         Some(t) => t,
-        None => now_iso(),
+        None => file_or_now_iso(file),
     };
     let mut ev = base_event(
         stable_id(&["qwencoder", file, "stats", &s(or(total, input_tokens))]),
@@ -536,7 +541,7 @@ async fn parse_dashboard_scrape(file: &str) -> Vec<UsageEvent> {
     };
     let scraped_at = match g(&d, "scrapedAt") {
         Some(Value::String(t)) if !t.is_empty() => t.clone(),
-        _ => now_iso(),
+        _ => file_or_now_iso(file),
     };
     let day = slice10(&scraped_at);
     let empty: Vec<Value> = Vec::new();

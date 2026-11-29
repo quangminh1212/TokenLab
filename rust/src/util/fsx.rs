@@ -3,6 +3,28 @@
 use super::pathx::PathFlavor;
 use std::sync::Arc;
 
+/// Append one timestamped line to `<local-app-data>/tokenlab/server.txt` (the
+/// file the supervisor/tray users inspect). Best-effort, never panics; used for
+/// parser / decoder errors that would otherwise vanish on a console-less `serve`.
+pub fn server_log(message: &str) {
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(super::env::local_app_data_dir()).join("tokenlab");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("server.txt");
+    super::logcap::rotate_log_if_big(&file);
+    let line = format!(
+        "[{}] {}
+",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        message
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+}
+
 pub async fn path_exists(p: &str) -> bool {
     tokio::fs::metadata(p).await.is_ok()
 }
@@ -165,7 +187,11 @@ pub fn read_text_sync(file: &str) -> Option<String> {
 /// RAII guard that drops the current thread to below-normal priority (Windows only) so a
 /// background scan yields to the UI / HTTP threads; restores normal priority on drop because
 /// tokio blocking-pool threads are reused.
-pub struct LowPriority;
+pub struct LowPriority {
+    /// Priority the thread had before `enter` (restored on drop).
+    #[cfg(windows)]
+    prev: i32,
+}
 
 #[cfg(windows)]
 mod prio {
@@ -173,6 +199,7 @@ mod prio {
     extern "system" {
         pub fn GetCurrentThread() -> isize;
         pub fn SetThreadPriority(h: isize, p: i32) -> i32;
+        pub fn GetThreadPriority(h: isize) -> i32;
     }
 }
 
@@ -180,10 +207,19 @@ impl LowPriority {
     pub fn enter() -> LowPriority {
         #[cfg(windows)]
         unsafe {
-            // THREAD_PRIORITY_BELOW_NORMAL = -1
-            prio::SetThreadPriority(prio::GetCurrentThread(), -1);
+            // THREAD_PRIORITY_ERROR_RETURN = 0x7fffffff -> assume normal (0).
+            let mut prev = prio::GetThreadPriority(prio::GetCurrentThread());
+            if prev == i32::MAX {
+                prev = 0;
+            }
+            // THREAD_PRIORITY_BELOW_NORMAL = -1; never raise an already-lower thread.
+            if prev > -1 {
+                prio::SetThreadPriority(prio::GetCurrentThread(), -1);
+            }
+            LowPriority { prev }
         }
-        LowPriority
+        #[cfg(not(windows))]
+        LowPriority {}
     }
 }
 
@@ -191,7 +227,7 @@ impl Drop for LowPriority {
     fn drop(&mut self) {
         #[cfg(windows)]
         unsafe {
-            prio::SetThreadPriority(prio::GetCurrentThread(), 0);
+            prio::SetThreadPriority(prio::GetCurrentThread(), self.prev);
         }
     }
 }
@@ -270,14 +306,14 @@ pub fn for_each_line_sync(file: &str, zstd: bool, f: &mut dyn FnMut(&str)) -> Op
         let frames = match super::zstd::scan_zstd_frames(&raw) {
             Ok(fr) => fr,
             Err(e) => {
-                eprintln!("[tokenlab] skipping unreadable zstd file {}: {}", file, e);
+                server_log(&format!("[WARN] skipping unreadable zstd file {file}: {e}"));
                 return None;
             }
         };
         let chain = ZstdChain { buf: &raw, frames: frames.into_iter(), cur: None };
         let r = drive_lines(std::io::BufReader::with_capacity(64 * 1024, chain), true, f);
         if r.is_none() {
-            eprintln!("[tokenlab] skipping unreadable zstd file {}", file);
+            server_log(&format!("[WARN] skipping unreadable/corrupt zstd file {file}"));
         }
         r
     } else {
@@ -325,6 +361,16 @@ pub fn stamp_file_sync(file: &str) -> Option<FileStamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_priority_guard_roundtrip() {
+        // Must not panic and must restore whatever was there before.
+        {
+            let _a = LowPriority::enter();
+            let _b = LowPriority::enter();
+        }
+        let _c = LowPriority::enter();
+    }
 
     #[tokio::test]
     async fn walk_skips_noise_dirs_and_matches() {

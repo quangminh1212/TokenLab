@@ -262,15 +262,14 @@ pub async fn parse_grok(roots: Vec<String>) -> Result<Vec<UsageEvent>> {
 
             // Parse several sessions at once - sequential I/O was the main Grok scan cost.
             for chunk in session_dirs.chunks(SESSION_CONC) {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|dir| {
-                        let dir = dir.clone();
-                        tokio::spawn(async move { parse_grok_session_cached(&dir).await })
-                    })
-                    .collect();
-                for h in handles {
-                    let batch = h.await??;
+                // JoinSet aborts all outstanding tasks when dropped (scan deadline / early `?`).
+                let mut set = tokio::task::JoinSet::new();
+                for dir in chunk {
+                    let dir = dir.clone();
+                    set.spawn(async move { parse_grok_session_cached(&dir).await });
+                }
+                while let Some(h) = set.join_next().await {
+                    let batch = h??;
                     events.extend(batch);
                 }
             }

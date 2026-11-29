@@ -26,6 +26,20 @@ pub struct TokenBuckets {
     pub cache_reported: Option<bool>,
 }
 
+impl TokenBuckets {
+    /// Normalise to the "fresh input" convention used by pricing: when the source
+    /// reported a gross prompt count that already includes cache reads
+    /// (`input_includes_cache`), subtract the cache read from input. The flag is
+    /// cleared afterwards so the call is idempotent and cannot double-subtract.
+    pub fn net(mut self) -> Self {
+        if self.input_includes_cache == Some(true) {
+            self.input_tokens = (self.input_tokens - self.cache_read_tokens).max(0.0);
+            self.input_includes_cache = None;
+        }
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JS-ish value helpers
 // ---------------------------------------------------------------------------
@@ -627,7 +641,43 @@ pub fn split_usage_row(row: &SplittableUsage, requests: f64, start_ms: f64, end_
 
 /// Resolve the first usable timestamp (ISO string) from loosely-typed candidates.
 /// Falls back to "now" when nothing parses - callers should pass file mtime.
+/// Normalise a numeric epoch (seconds, ms, us or ns, by magnitude) to epoch ms.
+/// Results before 2000-01-01 or beyond now + 1 day are not timestamps.
+fn epoch_number_to_ms(f: f64) -> Option<f64> {
+    if !f.is_finite() || f <= 0.0 {
+        return None;
+    }
+    let ms = if f >= 1e17 {
+        f / 1e6
+    } else if f >= 1e14 {
+        f / 1e3
+    } else if f >= 1e11 {
+        f
+    } else if f >= 1e9 {
+        f * 1000.0
+    } else {
+        return None;
+    };
+    if ms < 946_684_800_000.0 || ms > now_ms() + 86_400_000.0 {
+        return None;
+    }
+    Some(ms)
+}
+
 pub fn extract_timestamp(candidates: &[Option<&Value>]) -> String {
+    extract_timestamp_or(candidates, None)
+}
+
+/// ISO mtime of `file` (stable across rescans); `None` when it cannot be stat'ed.
+pub fn file_mtime_iso(file: &str) -> Option<String> {
+    let m = std::fs::metadata(file).ok()?;
+    let d = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    to_iso_string(d.as_millis() as f64)
+}
+
+/// Like [`extract_timestamp`] but falls back to `fallback` (typically the file mtime) instead of
+/// wall-clock "now" when no candidate parses, so a rescan does not re-date old rows to today.
+pub fn extract_timestamp_or(candidates: &[Option<&Value>], fallback: Option<&str>) -> String {
     let zone = get_config_sync().timezone.clone();
     let stamp = |raw: &str| -> Option<String> {
         let ms = parse_timestamp_in_zone(raw, zone.as_deref());
@@ -653,22 +703,11 @@ pub fn extract_timestamp(candidates: &[Option<&Value>]) -> String {
             Value::Number(n) => {
                 if let Some(f) = n.as_f64() {
                     if f.is_finite() {
-                        // epoch ms / sec, or treat small integers as invalid for time
-                        if f <= 0.0 {
-                            continue;
-                        }
-                        let ms = if f > 1e12 {
-                            f
-                        } else if f > 1e9 {
-                            f * 1000.0
-                        } else {
-                            f
-                        };
-                        if ms < 1e11 {
-                            continue; // reject non-epoch noise
-                        }
-                        if let Some(iso) = to_iso_string(ms) {
-                            return iso;
+                        // epoch s / ms / us / ns by magnitude; out-of-range is noise
+                        if let Some(ms) = epoch_number_to_ms(f) {
+                            if let Some(iso) = to_iso_string(ms) {
+                                return iso;
+                            }
                         }
                     }
                 }
@@ -683,18 +722,9 @@ pub fn extract_timestamp(candidates: &[Option<&Value>]) -> String {
                         }
                         Some(Value::Number(n)) => {
                             if let Some(v) = n.as_f64() {
-                                if v.is_finite() && v > 0.0 {
-                                    let ms = if v > 1e12 {
-                                        v
-                                    } else if v > 1e9 {
-                                        v * 1000.0
-                                    } else {
-                                        f64::NAN
-                                    };
-                                    if ms.is_finite() {
-                                        if let Some(iso) = to_iso_string(ms) {
-                                            return iso;
-                                        }
+                                if let Some(ms) = epoch_number_to_ms(v) {
+                                    if let Some(iso) = to_iso_string(ms) {
+                                        return iso;
                                     }
                                 }
                             }
@@ -713,7 +743,9 @@ pub fn extract_timestamp(candidates: &[Option<&Value>]) -> String {
             _ => {}
         }
     }
-    // Prefer "unknown time" sentinel only as last resort - callers should pass file mtime
+    if let Some(f) = fallback.filter(|f| !f.is_empty()) {
+        return f.to_string();
+    }
     to_iso_string(now_ms()).unwrap_or_default()
 }
 
@@ -721,6 +753,41 @@ pub fn extract_timestamp(candidates: &[Option<&Value>]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn timestamp_fallback_is_stable_not_now() {
+        let r = json!({"x": 1});
+        let fb = "2024-02-03T04:05:06.000Z";
+        assert_eq!(extract_timestamp_or(&[Some(&r)], Some(fb)), fb);
+        assert_eq!(extract_timestamp_or(&[Some(&r)], Some(fb)), fb);
+        let ok = json!({"timestamp": "2024-01-02T03:04:05.000Z"});
+        assert_eq!(extract_timestamp_or(&[Some(&ok)], Some(fb)), "2024-01-02T03:04:05.000Z");
+    }
+
+    #[test]
+    fn net_subtracts_cache_once() {
+        let u = json!({"prompt_tokens": 1000, "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 900}});
+        let b = extract_token_buckets(Some(&u)).unwrap().net();
+        assert_eq!(b.input_tokens, 100.0);
+        assert_eq!(b.cache_read_tokens, 900.0);
+        assert_eq!(b.input_includes_cache, None);
+        assert_eq!(b.clone().net().input_tokens, 100.0);
+        let anth = json!({"input_tokens": 10, "cache_read_input_tokens": 900});
+        assert_eq!(extract_token_buckets(Some(&anth)).unwrap().net().input_tokens, 10.0);
+    }
+
+    #[test]
+    fn epoch_numbers_normalised_by_magnitude() {
+        let ms = 1_750_000_000_000.0;
+        assert_eq!(epoch_number_to_ms(ms / 1000.0), Some(ms));
+        assert_eq!(epoch_number_to_ms(ms), Some(ms));
+        assert_eq!(epoch_number_to_ms(ms * 1e3), Some(ms));
+        assert_eq!(epoch_number_to_ms(ms * 1e6), Some(ms));
+        assert_eq!(epoch_number_to_ms(42.0), None);
+        assert_eq!(epoch_number_to_ms(4.0e12), None); // year ~2096, future
+        assert_eq!(extract_timestamp(&[Some(&json!(ms * 1e3))]), "2025-06-15T15:06:40.000Z");
+    }
 
     #[test]
     fn openai_shape_with_cached() {

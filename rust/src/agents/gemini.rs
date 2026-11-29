@@ -2,6 +2,9 @@
 //!
 //! `~/.gemini/tmp/<project>/chats/session-*.json`.
 
+/// Session JSON files larger than this are skipped (the whole file is parsed into a Value).
+const MAX_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+
 use serde_json::{Map, Value};
 
 use crate::agents::shared::env::{path_env, unique};
@@ -9,7 +12,7 @@ use crate::agents::{parse_fn, AgentModule};
 use crate::pricing::apply_pricing;
 use crate::types::{AgentId, UsageEvent};
 use crate::util::{
-    env_nonempty, js_num_to_string, now_ms, num_opt, path_exists, read_text, stable_id, to_iso_string, walk_files,
+    env_nonempty, js_num_to_string, num_opt, path_exists, read_text, stable_id, to_iso_string, walk_files,
     WalkOptions,
 };
 
@@ -59,6 +62,13 @@ pub async fn parse_gemini(roots: &[String]) -> anyhow::Result<Vec<UsageEvent>> {
             // Unchanged sessions are served from the previous scan (scan_index).
             let mut file_events = crate::util::scan_index::events_for_file(AgentId::Gemini, &file, || async {
             let mut events: Vec<UsageEvent> = Vec::new();
+            // Session files are small JSON; refuse pathological ones before reading them whole.
+            if let Some(st) = crate::util::stamp_file(&file).await {
+                if st.size > MAX_SESSION_BYTES {
+                    eprintln!("[tokenlab] gemini: skipping {} ({} bytes > {} byte cap)", file, st.size, MAX_SESSION_BYTES);
+                    return Ok(events);
+                }
+            }
             let text = match read_text(&file).await {
                 Some(t) if !t.is_empty() => t,
                 _ => return Ok(events),
@@ -67,20 +77,30 @@ pub async fn parse_gemini(roots: &[String]) -> anyhow::Result<Vec<UsageEvent>> {
                 Ok(d) => d,
                 Err(_) => return Ok(events),
             };
-            let single;
             let messages: &[Value] = match &data {
                 Value::Array(a) => a.as_slice(),
                 Value::Object(o) => match o.get("messages") {
                     Some(Value::Array(a)) => a.as_slice(),
-                    _ => {
-                        single = [data.clone()];
-                        &single
-                    }
+                    _ => std::slice::from_ref(&data),
                 },
-                _ => {
-                    single = [data.clone()];
-                    &single
-                }
+                _ => std::slice::from_ref(&data),
+            };
+
+            // Timestamp fallback for rows without their own: session start, then
+            // file mtime. Never wall-clock now(), which drifts on every re-parse.
+            let session_ts: Option<String> = match &data {
+                Value::Object(o) => nonempty_str(o, "startTime")
+                    .or_else(|| nonempty_str(o, "lastUpdated"))
+                    .or_else(|| nonempty_str(o, "createdAt")),
+                _ => None,
+            };
+            let fallback_ts: String = match session_ts {
+                Some(s) => s,
+                None => match tokio::fs::metadata(&file).await {
+                    Ok(md) => to_iso_string(crate::util::stamp_from_metadata(&md).mtime_ms.trunc())
+                        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string()),
+                    Err(_) => "1970-01-01T00:00:00.000Z".to_string(),
+                },
             };
 
             let mut idx = 0usize;
@@ -90,6 +110,43 @@ pub async fn parse_gemini(roots: &[String]) -> anyhow::Result<Vec<UsageEvent>> {
                     Value::Object(m) => m,
                     _ => continue,
                 };
+                // Real Gemini CLI shape: tokens:{input,output,cached,thoughts,tool,total}
+                if let Some(Value::Object(t)) = m.get("tokens") {
+                    let tcached = num_opt(t.get("cached"));
+                    // `input` includes cached; never go negative (no double count).
+                    let tin = (num_opt(t.get("input")) - tcached).max(0.0)
+                        // `tool` is tool-result prompt tokens: billed as input.
+                        + num_opt(t.get("tool"));
+                    let tout = num_opt(t.get("output")) + num_opt(t.get("thoughts"));
+                    if tin + tout + tcached <= 0.0 {
+                        continue;
+                    }
+                    let model = nonempty_str(m, "model");
+                    let ts = nonempty_str(m, "timestamp")
+                        .or_else(|| nonempty_str(m, "createdAt"))
+                        .unwrap_or_else(|| fallback_ts.clone());
+                    events.push(apply_pricing(UsageEvent {
+                        id: stable_id(&[
+                            "gemini",
+                            file.as_str(),
+                            idx.to_string().as_str(),
+                            js_num_to_string(tin).as_str(),
+                            js_num_to_string(tout).as_str(),
+                        ]).into(),
+                        agent: AgentId::Gemini,
+                        model: model.map(Into::into),
+                        timestamp: ts.into(),
+                        input_tokens: tin,
+                        output_tokens: tout,
+                        cache_read_tokens: tcached,
+                        cache_write_tokens: 0.0,
+                        workspace: None,
+                        source_path: file.clone().into(),
+                        cache_reported: if t.contains_key("cached") { Some(true) } else { None },
+                        ..Default::default()
+                    }));
+                    continue;
+                }
                 let usage_val = coalesce(m, &["usage", "tokenUsage"]);
                 let usage: &Map<String, Value> = match usage_val {
                     Some(Value::Object(u)) => u,
@@ -113,7 +170,7 @@ pub async fn parse_gemini(roots: &[String]) -> anyhow::Result<Vec<UsageEvent>> {
                 let model = nonempty_str(m, "model");
                 let ts = nonempty_str(m, "timestamp")
                     .or_else(|| nonempty_str(m, "createdAt"))
-                    .unwrap_or_else(|| to_iso_string(now_ms()).unwrap_or_default());
+                    .unwrap_or_else(|| fallback_ts.clone());
 
                 events.push(apply_pricing(UsageEvent {
                     id: stable_id(&[
@@ -192,5 +249,23 @@ mod tests {
         assert_eq!(events[1].input_tokens, 5.0);
         assert_eq!(events[1].cache_reported, None);
         assert_eq!(events[1].source_path, file.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn tokens_object_counts_thoughts_and_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let chats = dir.path().join("proj").join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(
+            chats.join("session-2.json"),
+            r#"{"messages":[{"model":"gemini-2.5-pro","timestamp":"2026-01-01T00:00:00.000Z",
+               "tokens":{"input":100,"output":10,"cached":40,"thoughts":7,"tool":3,"total":160}}]}"#,
+        )
+        .unwrap();
+        let events = parse_gemini(&[dir.path().to_string_lossy().to_string()]).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].input_tokens, 63.0);
+        assert_eq!(events[0].output_tokens, 17.0);
+        assert_eq!(events[0].cache_read_tokens, 40.0);
     }
 }

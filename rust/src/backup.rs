@@ -13,7 +13,7 @@
 #![allow(clippy::type_complexity)]
 
 use crate::config::{
-    get_config_sync, load_config, save_config, PricingConfig, XlabTokenConfig,
+    get_config_sync, load_config, save_config, update_config, PricingConfig, XlabTokenConfig,
 };
 use crate::openrouter_models::{
     get_open_router_fetched_at, get_open_router_models_sync, openrouter_cache_path,
@@ -690,8 +690,9 @@ pub async fn migrate_legacy_data_dir() {
             if path_exists(&tp).await {
                 target_size = tokio::fs::metadata(&tp).await?.len();
             }
-            // Never overwrite a richer current cache with an older smaller one.
-            if target_size > 0 && target_size >= legacy_size {
+            // Never overwrite an existing non-empty target: byte size says nothing
+            // about data richness, and load_scan_cache unions legacy candidates by id.
+            if target_size > 0 {
                 return Ok(());
             }
             let dir = pf.dirname(&tp);
@@ -734,123 +735,129 @@ pub async fn migrate_legacy_data_dir() {
             // `{ ...null, ...cur }` style spreads tolerate non-objects; mirror that.
             _ => Map::new(),
         };
-        let cur = load_config().await;
-        let cur_val = serde_json::to_value(&cur).map_err(|e| err_msg(&e))?;
-        let cur_obj = match &cur_val {
-            Value::Object(m) => m.clone(),
-            _ => Map::new(),
-        };
-        let mut merged: Map<String, Value> = legacy_obj.clone();
-        for (k, v) in &cur_obj {
-            merged.insert(k.clone(), v.clone());
-        }
-        // Deep-merge customRates (legacy rates fill gaps; current wins).
-        let legacy_rates = legacy_obj
-            .get("pricing")
-            .and_then(|p| p.get("customRates"))
-            .and_then(|r| r.as_object())
-            .cloned();
-        let cur_rates: Map<String, Value> = cur_obj
-            .get("pricing")
-            .and_then(|p| p.get("customRates"))
-            .and_then(|r| r.as_object())
-            .cloned()
-            .unwrap_or_default();
-        if let Some(lr) = legacy_rates {
-            let mut pricing: Map<String, Value> = match cur_obj.get("pricing") {
-                Some(Value::Object(m)) if js_truthy(&Value::Object(m.clone())) => m.clone(),
-                _ => {
-                    let mut m = Map::new();
-                    m.insert("currency".into(), Value::String("USD".into()));
-                    m
-                }
-            };
-            let mut rates = lr;
-            for (k, v) in cur_rates {
-                rates.insert(k, v);
-            }
-            pricing.insert("customRates".into(), Value::Object(rates));
-            merged.insert("pricing".into(), Value::Object(pricing));
-        }
-        // Gist link: current always wins when set.
-        if let Some(Value::Object(lb)) = legacy_obj.get("backup") {
-            let cb: Map<String, Value> = match cur_obj.get("backup") {
-                Some(Value::Object(m)) => m.clone(),
+        let merged_out: std::cell::RefCell<Option<Map<String, Value>>> = std::cell::RefCell::new(None);
+        update_config(|prev| {
+            let cur = prev.clone();
+            let cur_val = serde_json::to_value(&cur)?;
+            let cur_obj = match &cur_val {
+                Value::Object(m) => m.clone(),
                 _ => Map::new(),
             };
-            let str_of = |m: &Map<String, Value>, k: &str| -> String {
-                match m.get(k) {
-                    Some(v) if js_truthy(v) => js_trim(&js_string_of(v)).to_string(),
-                    _ => String::new(),
-                }
-            };
-            let raw_of = |m: &Map<String, Value>, k: &str| -> String {
-                match m.get(k) {
-                    Some(v) if js_truthy(v) => js_string_of(v),
-                    _ => String::new(),
-                }
-            };
-            let cur_id = str_of(&cb, "gistId");
-            let leg_id = str_of(lb, "gistId");
-            let cur_url = str_of(&cb, "gistUrl");
-            let leg_url = str_of(lb, "gistUrl");
-            let cur_last = raw_of(&cb, "lastBackupAt");
-            let leg_last = raw_of(lb, "lastBackupAt");
-            let newer_last: Option<String> = if !cur_last.is_empty() && !leg_last.is_empty() {
-                if js_date_parse(&cur_last) >= js_date_parse(&leg_last) {
-                    Some(cur_last.clone())
-                } else {
-                    Some(leg_last.clone())
-                }
-            } else if !cur_last.is_empty() {
-                Some(cur_last.clone())
-            } else if !leg_last.is_empty() {
-                Some(leg_last.clone())
-            } else {
-                None
-            };
-            let mut nb: Map<String, Value> = lb.clone();
-            for (k, v) in &cb {
-                nb.insert(k.clone(), v.clone());
+            let mut merged: Map<String, Value> = legacy_obj.clone();
+            for (k, v) in &cur_obj {
+                merged.insert(k.clone(), v.clone());
             }
-            // githubToken: cb.githubToken || lb.githubToken
-            let token = match cb.get("githubToken") {
-                Some(v) if js_truthy(v) => Some(v.clone()),
-                _ => lb.get("githubToken").cloned(),
-            };
-            set_or_remove(&mut nb, "githubToken", token);
-            let gist_id = if !cur_id.is_empty() {
-                Some(cur_id.clone())
-            } else if !leg_id.is_empty() {
-                Some(leg_id.clone())
-            } else {
-                None
-            };
-            set_or_remove(&mut nb, "gistId", gist_id.map(Value::String));
-            let gist_url = {
-                let first = if !cur_id.is_empty() { cur_url.clone() } else { String::new() };
-                if !first.is_empty() {
-                    Some(first)
-                } else if !cur_url.is_empty() {
-                    Some(cur_url.clone())
-                } else if !leg_url.is_empty() {
-                    Some(leg_url.clone())
+            // Deep-merge customRates (legacy rates fill gaps; current wins).
+            let legacy_rates = legacy_obj
+                .get("pricing")
+                .and_then(|p| p.get("customRates"))
+                .and_then(|r| r.as_object())
+                .cloned();
+            let cur_rates: Map<String, Value> = cur_obj
+                .get("pricing")
+                .and_then(|p| p.get("customRates"))
+                .and_then(|r| r.as_object())
+                .cloned()
+                .unwrap_or_default();
+            if let Some(lr) = legacy_rates {
+                let mut pricing: Map<String, Value> = match cur_obj.get("pricing") {
+                    Some(Value::Object(m)) if js_truthy(&Value::Object(m.clone())) => m.clone(),
+                    _ => {
+                        let mut m = Map::new();
+                        m.insert("currency".into(), Value::String("USD".into()));
+                        m
+                    }
+                };
+                let mut rates = lr;
+                for (k, v) in cur_rates {
+                    rates.insert(k, v);
+                }
+                pricing.insert("customRates".into(), Value::Object(rates));
+                merged.insert("pricing".into(), Value::Object(pricing));
+            }
+            // Gist link: current always wins when set.
+            if let Some(Value::Object(lb)) = legacy_obj.get("backup") {
+                let cb: Map<String, Value> = match cur_obj.get("backup") {
+                    Some(Value::Object(m)) => m.clone(),
+                    _ => Map::new(),
+                };
+                let str_of = |m: &Map<String, Value>, k: &str| -> String {
+                    match m.get(k) {
+                        Some(v) if js_truthy(v) => js_trim(&js_string_of(v)).to_string(),
+                        _ => String::new(),
+                    }
+                };
+                let raw_of = |m: &Map<String, Value>, k: &str| -> String {
+                    match m.get(k) {
+                        Some(v) if js_truthy(v) => js_string_of(v),
+                        _ => String::new(),
+                    }
+                };
+                let cur_id = str_of(&cb, "gistId");
+                let leg_id = str_of(lb, "gistId");
+                let cur_url = str_of(&cb, "gistUrl");
+                let leg_url = str_of(lb, "gistUrl");
+                let cur_last = raw_of(&cb, "lastBackupAt");
+                let leg_last = raw_of(lb, "lastBackupAt");
+                let newer_last: Option<String> = if !cur_last.is_empty() && !leg_last.is_empty() {
+                    if js_date_parse(&cur_last) >= js_date_parse(&leg_last) {
+                        Some(cur_last.clone())
+                    } else {
+                        Some(leg_last.clone())
+                    }
+                } else if !cur_last.is_empty() {
+                    Some(cur_last.clone())
+                } else if !leg_last.is_empty() {
+                    Some(leg_last.clone())
                 } else {
                     None
+                };
+                let mut nb: Map<String, Value> = lb.clone();
+                for (k, v) in &cb {
+                    nb.insert(k.clone(), v.clone());
                 }
-            };
-            set_or_remove(&mut nb, "gistUrl", gist_url.map(Value::String));
-            set_or_remove(&mut nb, "lastBackupAt", newer_last.map(Value::String));
-            let auto_daily = match cb.get("autoDaily") {
-                Some(v) => Some(v.clone()),
-                None => lb.get("autoDaily").cloned(),
-            };
-            set_or_remove(&mut nb, "autoDaily", auto_daily);
-            merged.insert("backup".into(), Value::Object(nb));
-        }
-        let merged_cfg: XlabTokenConfig =
-            serde_json::from_value(Value::Object(merged.clone())).map_err(|e| err_msg(&e))?;
-        save_config(&merged_cfg).await.map_err(|e| err_msg(&e))?;
+                // githubToken: cb.githubToken || lb.githubToken
+                let token = match cb.get("githubToken") {
+                    Some(v) if js_truthy(v) => Some(v.clone()),
+                    _ => lb.get("githubToken").cloned(),
+                };
+                set_or_remove(&mut nb, "githubToken", token);
+                let gist_id = if !cur_id.is_empty() {
+                    Some(cur_id.clone())
+                } else if !leg_id.is_empty() {
+                    Some(leg_id.clone())
+                } else {
+                    None
+                };
+                set_or_remove(&mut nb, "gistId", gist_id.map(Value::String));
+                let gist_url = {
+                    let first = if !cur_id.is_empty() { cur_url.clone() } else { String::new() };
+                    if !first.is_empty() {
+                        Some(first)
+                    } else if !cur_url.is_empty() {
+                        Some(cur_url.clone())
+                    } else if !leg_url.is_empty() {
+                        Some(leg_url.clone())
+                    } else {
+                        None
+                    }
+                };
+                set_or_remove(&mut nb, "gistUrl", gist_url.map(Value::String));
+                set_or_remove(&mut nb, "lastBackupAt", newer_last.map(Value::String));
+                let auto_daily = match cb.get("autoDaily") {
+                    Some(v) => Some(v.clone()),
+                    None => lb.get("autoDaily").cloned(),
+                };
+                set_or_remove(&mut nb, "autoDaily", auto_daily);
+                merged.insert("backup".into(), Value::Object(nb));
+            }
+            let merged_cfg: XlabTokenConfig = serde_json::from_value(Value::Object(merged.clone()))?;
+            *merged_out.borrow_mut() = Some(merged);
+            Ok(merged_cfg)
+        })
+        .await
+        .map_err(|e| err_msg(&e))?;
+        let merged = merged_out.into_inner().unwrap_or_default();
         // Keep legacy file in sync so a future merge cannot resurrect a dead id.
         let mb = merged.get("backup").and_then(|b| b.as_object());
         let get_s = |k: &str| -> Option<String> {
@@ -1104,9 +1111,56 @@ pub fn merge_events_by_id_prefer_richer(lists: &[&[UsageEvent]]) -> Vec<UsageEve
     }
     // Policy: over-count rather than miss usage; usage only grows.
     let merged: Vec<UsageEvent> = by_id.into_values().cloned().collect();
-    collapse_exact_usage_duplicates_owned(collapse_source_path_rollups_owned(collapse_router_daily_events_owned(
-        merged,
-    )))
+    drop_superseded_gist_hour_rows_owned(collapse_exact_usage_duplicates_owned(
+        collapse_source_path_rollups_owned(collapse_router_daily_events_owned(merged)),
+    ))
+}
+
+/// A later Gist snapshot of a machine turns earlier hourly rows into a daily
+/// row for the same day. Drop gist-hour rows already covered by a gist-daily
+/// row of the same machine x agent x model x day (the daily row's timestamp is
+/// the last event of the day, so it is not older than any hour row it covers;
+/// a straddling day, whose daily row ends before its hour rows, is kept).
+pub fn drop_superseded_gist_hour_rows_owned(events: Vec<UsageEvent>) -> Vec<UsageEvent> {
+    const HOUR: &str = "backup:gist-hour:";
+    const DAY: &str = "backup:gist-daily:";
+    if !events.iter().any(|e| e.source_path.as_str().starts_with(HOUR)) {
+        return events;
+    }
+    let key = |e: &UsageEvent, mid: &str| {
+        format!(
+            "{}|{}|{}|{}",
+            mid,
+            e.agent.as_str(),
+            e.model.as_deref().unwrap_or(""),
+            slice_prefix(&e.timestamp.to_str(), 10)
+        )
+    };
+    let mut daily: HashMap<String, f64> = HashMap::new();
+    for e in &events {
+        if let Some(mid) = e.source_path.as_str().strip_prefix(DAY) {
+            let ts = e.timestamp.js_ms();
+            if !ts.is_nan() {
+                let slot = daily.entry(key(e, mid)).or_insert(f64::NEG_INFINITY);
+                if ts > *slot {
+                    *slot = ts;
+                }
+            }
+        }
+    }
+    if daily.is_empty() {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|e| match e.source_path.as_str().strip_prefix(HOUR) {
+            Some(mid) => {
+                let ts = e.timestamp.js_ms();
+                !(ts.is_finite() && daily.get(&key(e, mid)).map_or(false, |d| *d >= ts))
+            }
+            None => true,
+        })
+        .collect()
 }
 
 /// 128-bit digest of a key buffer. The buffer holds exactly the bytes the old
@@ -1126,7 +1180,10 @@ fn key128(buf: &str) -> u128 {
 /// consumed and no event is cloned (first-occurrence order, richer row wins).
 pub fn merge_events_by_id_prefer_richer_owned(lists: Vec<Vec<UsageEvent>>) -> Vec<UsageEvent> {
     let total: usize = lists.iter().map(|l| l.len()).sum();
-    merge_by_id_core(total, lists.into_iter().flatten().map(std::borrow::Cow::Owned))
+    drop_superseded_gist_hour_rows_owned(merge_by_id_core(
+        total,
+        lists.into_iter().flatten().map(std::borrow::Cow::Owned),
+    ))
 }
 
 /// Shared id-merge: first-occurrence order, richer row wins. Borrowed rows are
@@ -1669,6 +1726,7 @@ fn gap_fill_router_day_from_dailies(dailies: &[UsageEvent], requests: &[UsageEve
         ne.output_tokens = rem_out;
         ne.cache_read_tokens = rem_cache_r;
         ne.cache_write_tokens = rem_cache_w;
+        ne.cache_write_1h_tokens = (n0(d.cache_write_1h_tokens) * ratio).floor().max(0.0).min(rem_cache_w);
         ne.total_tokens = if parts > 0.0 { parts } else { rem_tok };
         ne.estimated_cost = Some(rem_cost);
         ne.request_count = Some(if rem_req > 0.0 {
@@ -2153,14 +2211,25 @@ fn better<'a>(a: &'a MonoBucket, b: &'a MonoBucket) -> &'a MonoBucket {
     if b.tok > a.tok * 1.001 {
         return b;
     }
-    if a.billed_cost > b.billed_cost * 1.001 {
+    let any_router = a.events.iter().any(is_router_agent_ev) || b.events.iter().any(is_router_agent_ev);
+    if !any_router {
+        // Same token weight on a non-router day: the fresh row carries the
+        // current prices (repricing may legitimately lower the cost), so a
+        // cost difference must never resurrect the previous snapshot.
+        let ca = a.billed_cost.max(a.cost);
+        let cb = b.billed_cost.max(b.cost);
+        if (ca - cb).abs() > ca.max(cb) * 0.001 {
+            return b;
+        }
+    }
+    if any_router && a.billed_cost > b.billed_cost * 1.001 {
         return a;
     }
-    if b.billed_cost > a.billed_cost * 1.001 {
+    if any_router && b.billed_cost > a.billed_cost * 1.001 {
         return b;
     }
     let both_router_rollups = a.events.iter().all(is_router_rollup) && b.events.iter().all(is_router_rollup);
-    if !both_router_rollups {
+    if !both_router_rollups && any_router {
         if a.cost > b.cost * 1.001 {
             return a;
         }
@@ -2253,12 +2322,31 @@ pub fn enforce_monotonic_agent_days_owned(prev: Vec<UsageEvent>, next: Vec<Usage
                     .filter(|ev| ev.cache_reported == Some(true))
                     .map(|ev| &ev.id)
                     .collect();
+                // Rows of the loser from a source the winner never saw (rotated /
+                // pruned log, or a new session) are distinct usage: keep them.
+                let win_ids: HashSet<EventId> = winner.events.iter().map(|ev| ev.id.clone()).collect();
+                let win_srcs: HashSet<String> = winner
+                    .events
+                    .iter()
+                    .filter(|ev| !ev.source_path.as_str().is_empty())
+                    .map(|ev| ev.source_path.as_str().to_string())
+                    .collect();
+                let extra: Vec<UsageEvent> = loser
+                    .events
+                    .iter()
+                    .filter(|ev| {
+                        let sp = ev.source_path.as_str();
+                        !sp.is_empty() && !win_srcs.contains(sp) && !win_ids.contains(&ev.id)
+                    })
+                    .cloned()
+                    .collect();
                 for mut event in winner.events {
                     if event.cache_reported != Some(true) && reported_by_id.contains(&event.id) {
                         event.cache_reported = Some(true);
                     }
                     out.push(event);
                 }
+                out.extend(extra);
             }
             (None, Some(n)) => out.extend(n.events),
             (Some(p), None) => out.extend(p.events),
@@ -2575,6 +2663,7 @@ fn sanitize_event_value(item: &Value) -> Option<UsageEvent> {
     let output_tokens = n0(js_number_of(o.get("outputTokens")));
     let cache_read_tokens = n0(js_number_of(o.get("cacheReadTokens")));
     let cache_write_tokens = n0(js_number_of(o.get("cacheWriteTokens")));
+    let cache_write_1h_tokens = n0(js_number_of(o.get("cacheWrite1hTokens"))).min(cache_write_tokens);
     // XLab Router -> RouterLab (canonical agent id)
     let agent = normalize_agent_id(Some(agent_raw));
     let legacy_devin_cache_reported = matches!(o.get("cacheReported"), None | Some(Value::Null))
@@ -2642,6 +2731,7 @@ fn sanitize_event_value(item: &Value) -> Option<UsageEvent> {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens,
         total_tokens,
         estimated_cost,
         currency: currency.into(),
@@ -2706,6 +2796,7 @@ fn sanitize_typed_events_owned(mut events: Vec<UsageEvent>) -> Vec<UsageEvent> {
         e.output_tokens = output_tokens;
         e.cache_read_tokens = cache_read_tokens;
         e.cache_write_tokens = cache_write_tokens;
+        e.cache_write_1h_tokens = n0(e.cache_write_1h_tokens).min(cache_write_tokens);
         e.total_tokens = total_tokens;
         e.estimated_cost = e.estimated_cost.filter(|c| !c.is_nan());
         e.estimated = estimated;
@@ -2749,6 +2840,7 @@ fn sanitize_typed_events(events: &[UsageEvent]) -> Vec<UsageEvent> {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                cache_write_1h_tokens: n0(e.cache_write_1h_tokens).min(cache_write_tokens),
                 total_tokens,
                 estimated_cost: e.estimated_cost.filter(|c| !c.is_nan()),
                 currency: e.currency.clone(),
@@ -2838,10 +2930,29 @@ pub async fn save_imported_events(events: &[UsageEvent]) -> anyhow::Result<()> {
     let tmp = format!("{}.{}.{}.tmp", p, std::process::id(), now_ms() as u64);
     let bak = format!("{}.bak", p);
     let r: anyhow::Result<()> = async {
-        tokio::fs::write(&tmp, &json).await?;
-        // Keep the previous file as .bak (best effort).
+        {
+            let mut f = tokio::fs::File::create(&tmp).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut f, json.as_bytes()).await?;
+            tokio::io::AsyncWriteExt::flush(&mut f).await?;
+            f.sync_all().await?;
+        }
+        // Keep the previous file as .bak (best effort), only when it is valid.
         if path_exists(&p).await {
-            let _ = tokio::fs::copy(&p, &bak).await;
+            if imported_events_file_looks_complete(&p).await {
+                let bak_tmp = format!("{}.{}.tmp", bak, std::process::id());
+                match tokio::fs::copy(&p, &bak_tmp).await {
+                    Ok(_) => {
+                        if tokio::fs::rename(&bak_tmp, &bak).await.is_err() {
+                            let _ = tokio::fs::remove_file(&bak_tmp).await;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&bak_tmp).await;
+                    }
+                }
+            } else {
+                log_error("saveImportedEvents: existing main looks truncated; .bak left untouched");
+            }
         }
         // Windows: rename over an existing file can fail transiently (AV/indexer).
         let mut last: Option<std::io::Error> = None;
@@ -2854,16 +2965,11 @@ pub async fn save_imported_events(events: &[UsageEvent]) -> anyhow::Result<()> {
                 }
             }
         }
-        // Last resort: write in place.
-        tokio::fs::write(&p, &json).await.map_err(|e| {
-            anyhow::anyhow!(
-                "write imported events failed: {} (rename: {})",
-                e,
-                last.as_ref().map(|l| l.to_string()).unwrap_or_default()
-            )
-        })?;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        Ok(())
+        // Never truncate the real file in place: fail and keep the old one intact.
+        Err(anyhow::anyhow!(
+            "write imported events failed: rename: {}",
+            last.as_ref().map(|l| l.to_string()).unwrap_or_default()
+        ))
     }
     .await;
     if let Err(e) = r {
@@ -3554,6 +3660,10 @@ async fn scan_cache_file_looks_complete(path: &str) -> bool {
     head_ok && tail_ok
 }
 
+async fn imported_events_file_looks_complete(path: &str) -> bool {
+    scan_cache_file_looks_complete(path).await
+}
+
 static SCAN_CACHE_TMP_SWEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Best-effort, once per process: delete `<cache>.<pid>.<ms>.tmp` leftovers from
@@ -3586,6 +3696,27 @@ async fn sweep_stale_scan_cache_tmp(cache_path: &str) {
             let _ = tokio::fs::remove_file(ent.path()).await;
         }
     }
+}
+
+/// Copy `src` to `tmp` and fsync it so a later rename is crash-safe.
+async fn durable_copy_tmp(src: &str, tmp: &str) -> std::io::Result<()> {
+    tokio::fs::copy(src, tmp).await?;
+    let f = tokio::fs::OpenOptions::new().write(true).open(tmp).await?;
+    f.sync_all().await
+}
+
+/// Replace `dst` with a copy of `src` via `<dst>.tmp` + fsync + rename, so a
+/// crash mid-copy never destroys the previous good `dst`.
+async fn durable_copy_replace(src: &str, dst: &str) -> std::io::Result<()> {
+    let tmp = format!("{}.{}.tmp", dst, std::process::id());
+    let res = match durable_copy_tmp(src, &tmp).await {
+        Ok(()) => tokio::fs::rename(&tmp, dst).await,
+        Err(e) => Err(e),
+    };
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res
 }
 
 pub async fn save_scan_cache(events: &[UsageEvent], opts: SaveScanCacheOpts) -> anyhow::Result<()> {
@@ -3661,8 +3792,28 @@ pub async fn save_scan_cache(events: &[UsageEvent], opts: SaveScanCacheOpts) -> 
             let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
             serde_json::to_writer(&mut w, &*clean)?;
             w.flush()?;
+            // fsync before the rename so a power loss cannot land the rename first.
+            w.get_ref().sync_all()?;
             Ok(())
         })?;
+        // Thin-guard (all modes): never replace a substantial main with an empty
+        // or far thinner snapshot (e.g. after a transient load failure).
+        if let (Ok(old_m), Ok(new_m)) = (tokio::fs::metadata(&p).await, tokio::fs::metadata(&tmp).await) {
+            let (old_len, new_len) = (old_m.len(), new_m.len());
+            let too_thin = (clean_len == 0 && old_len > 2)
+                || (mode == SaveMode::Quick && old_len > (1 << 20) && new_len * 2 < old_len);
+            if too_thin {
+                log_error(&format!(
+                    "saveScanCache: refusing thin {} save ({} rows, {} bytes vs {} bytes on disk)",
+                    mode_label(mode),
+                    clean_len,
+                    new_len,
+                    old_len
+                ));
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Ok(());
+            }
+        }
         // Derived binary snapshot (body now, header after the main rename).
         snap_info = if clean_len > 0 && env_nonempty("TOKENLAB_NO_SNAPSHOT").is_none() {
             cpu_heavy(|| {
@@ -3686,29 +3837,29 @@ pub async fn save_scan_cache(events: &[UsageEvent], opts: SaveScanCacheOpts) -> 
                 log_error("saveScanCache: main was truncated/corrupt; kept .bak untouched");
             }
         } else if path_exists(&p).await {
-            let _ = tokio::fs::remove_file(&bak).await;
-            if let Err(err) = tokio::fs::rename(&p, &bak).await {
-                // Fallback: copy if rename fails (cross-device / locked)
-                if let Err(err2) = tokio::fs::copy(&p, &bak).await {
-                    log_error(&format!("saveScanCache: backup rotate failed: {}", err_msg(&err2)));
-                }
-                log_error(&format!(
-                    "saveScanCache: rename main\u{2192}bak failed (used copy fallback): {}",
-                    err_msg(&err)
-                ));
+            // Copy (not rename) so main is never absent: the final tmp->main rename
+            // atomically replaces it. .bak is replaced atomically too.
+            let bak_tmp = format!("{}.{}.tmp", bak, std::process::id());
+            let rotated = match durable_copy_tmp(&p, &bak_tmp).await {
+                Ok(_) => tokio::fs::rename(&bak_tmp, &bak).await,
+                Err(e) => Err(e),
+            };
+            if let Err(err) = rotated {
+                let _ = tokio::fs::remove_file(&bak_tmp).await;
+                log_error(&format!("saveScanCache: backup rotate failed: {}", err_msg(&err)));
             }
         }
         tokio::fs::rename(&tmp, &p).await?;
         publish_scan_cache_snapshot(&p, &snap_tmp, snap_info.take()).await;
         // First write (or rotate failed): seed .bak so corrupt-main recovery works.
         if !path_exists(&bak).await {
-            if let Err(err) = tokio::fs::copy(&p, &bak).await {
+            if let Err(err) = durable_copy_replace(&p, &bak).await {
                 log_error(&format!("saveScanCache: seed bak failed: {}", err_msg(&err)));
             }
         }
         // Archive only on full saves.
         if mode == SaveMode::Full {
-            if let Err(err) = tokio::fs::copy(&p, scan_cache_archive_path()).await {
+            if let Err(err) = durable_copy_replace(&p, &scan_cache_archive_path()).await {
                 log_error(&format!("saveScanCache: archive copy failed: {}", err_msg(&err)));
             }
         }
@@ -4081,6 +4232,10 @@ async fn restore_openrouter(or: Option<&Value>) -> anyhow::Result<bool> {
         Some(a) if !a.is_empty() => a,
         _ => return Ok(false),
     };
+    if models_raw.len() > RESTORE_MAX_OPENROUTER_MODELS {
+        log_error("restoreOpenRouter: too many models; ignoring the OpenRouter block");
+        return Ok(false);
+    }
     let fetched = n0(js_number_of(or.get("fetchedAt")));
     let fetched_at = if fetched != 0.0 { fetched } else { now_ms() };
     let models: Vec<OpenRouterModelEntry> = models_raw
@@ -4149,6 +4304,12 @@ pub fn safe_mirror_path(root: &str, rel: &str) -> Option<String> {
     Some(full)
 }
 
+const RESTORE_MAX_MIRROR_FILES: usize = 2_000;
+const RESTORE_MAX_MIRROR_FILE_BYTES: usize = 8 * 1024 * 1024;
+const RESTORE_MAX_MIRROR_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const RESTORE_MAX_EVENTS: usize = 2_000_000;
+const RESTORE_MAX_OPENROUTER_MODELS: usize = 20_000;
+
 async fn restore_mirrors(mirrors: Option<&Value>) -> anyhow::Result<f64> {
     let obj = match mirrors {
         Some(Value::Object(o)) => o,
@@ -4156,11 +4317,26 @@ async fn restore_mirrors(mirrors: Option<&Value>) -> anyhow::Result<f64> {
     };
     let root = mirrors_root();
     let mut n = 0.0;
+    let mut total_bytes: usize = 0;
     for (rel, content) in obj {
+        if n as usize >= RESTORE_MAX_MIRROR_FILES {
+            log_error("restoreMirrors: file count cap reached; remaining mirrors skipped");
+            break;
+        }
         let content = match content.as_str() {
             Some(c) => c,
             None => continue,
         };
+        // Same allow-list as the mirror sync path, plus size caps.
+        if !is_allowed_mirror(rel) || content.len() > RESTORE_MAX_MIRROR_FILE_BYTES {
+            log_error(&format!("restoreMirrors: skipped {} (not allowed or too large)", rel));
+            continue;
+        }
+        if total_bytes + content.len() > RESTORE_MAX_MIRROR_TOTAL_BYTES {
+            log_error("restoreMirrors: total size cap reached; remaining mirrors skipped");
+            break;
+        }
+        total_bytes += content.len();
         let full = match safe_mirror_path(&root, rel) {
             Some(f) => f,
             None => continue,
@@ -4198,20 +4374,27 @@ fn rates_from_value(v: &Value) -> Option<IndexMap<String, crate::types::ModelRat
     let obj = v.as_object()?;
     let mut out: IndexMap<String, crate::types::ModelRate> = IndexMap::new();
     for (k, rv) in obj {
+        if k.is_empty() || k.len() > 200 || out.len() >= 2000 {
+            continue;
+        }
         if let Ok(rate) = serde_json::from_value::<crate::types::ModelRate>(rv.clone()) {
-            out.insert(k.clone(), rate);
+            let ok = |x: f64| x.is_finite() && (0.0..=1.0e6).contains(&x);
+            let opt_ok = |x: Option<f64>| x.map_or(true, ok);
+            if ok(rate.input_per_1m)
+                && ok(rate.output_per_1m)
+                && opt_ok(rate.cache_read_per_1m)
+                && opt_ok(rate.cache_write_per_1m)
+            {
+                out.insert(k.clone(), rate);
+            }
         }
     }
     Some(out)
 }
 
-/// Restore config (+ optional events / openrouter / mirrors). Same file format
-/// as Gist.
-pub async fn restore_backup(raw: &Value) -> anyhow::Result<RestoreResult> {
-    if !is_xlab_backup(raw) {
-        anyhow::bail!("Invalid backup file (expected tokenlab format)");
-    }
-    let prev = load_config().await;
+/// Config produced by applying a backup's `config` block over `prev`. Pure so it
+/// can run inside `update_config` (under the config lock).
+fn build_restored_config(prev: &XlabTokenConfig, raw: &Value) -> XlabTokenConfig {
     let empty = Value::Object(Map::new());
     let incoming = match raw.get("config") {
         Some(c @ Value::Object(_)) => c,
@@ -4221,25 +4404,20 @@ pub async fn restore_backup(raw: &Value) -> anyhow::Result<RestoreResult> {
     let in_backup = incoming.get("backup").filter(|b| b.is_object());
 
     let mut next_cfg = prev.clone();
+    // Only a valid IANA zone is accepted; host/port are machine-specific
+    // network settings and are never taken from a file.
     if let Some(tz) = nonempty_trimmed_str(incoming.get("timezone")) {
-        next_cfg.timezone = Some(tz);
-    }
-    if let Some(h) = nonempty_trimmed_str(incoming.get("host")) {
-        next_cfg.host = Some(h);
-    }
-    if let Some(Value::Number(n)) = incoming.get("port") {
-        if let Some(f) = n.as_f64() {
-            if f.is_finite() {
-                next_cfg.port = Some(f);
-            }
+        if tz == "UTC" || tz.parse::<chrono_tz::Tz>().is_ok() {
+            next_cfg.timezone = Some(tz);
         }
     }
 
     let mut pricing = prev.pricing.clone().unwrap_or_default();
     let in_currency = in_pricing
         .and_then(|p| p.get("currency"))
-        .filter(|c| js_truthy(c))
-        .map(js_string_of);
+        .and_then(|c| c.as_str())
+        .map(|c| c.trim().to_ascii_uppercase())
+        .filter(|c| c.len() == 3 && c.chars().all(|ch| ch.is_ascii_uppercase()));
     let prev_currency = prev
         .pricing
         .as_ref()
@@ -4261,11 +4439,15 @@ pub async fn restore_backup(raw: &Value) -> anyhow::Result<RestoreResult> {
     let mut backup = prev.backup.clone().unwrap_or_default();
     if let Some(ib) = in_backup {
         // Restore gist link metadata only - never a token from file
-        if let Some(v) = ib.get("gistId").filter(|v| js_truthy(v)) {
-            backup.gist_id = Some(js_string_of(v));
-        }
-        if let Some(v) = ib.get("gistUrl").filter(|v| js_truthy(v)) {
-            backup.gist_url = Some(js_string_of(v));
+        // Never redirect future uploads: an existing gist link is kept.
+        let had_gist = backup.gist_id.as_deref().map_or(false, |g| !g.is_empty());
+        if !had_gist {
+            if let Some(v) = ib.get("gistId").filter(|v| js_truthy(v)) {
+                backup.gist_id = Some(js_string_of(v));
+            }
+            if let Some(v) = ib.get("gistUrl").filter(|v| js_truthy(v)) {
+                backup.gist_url = Some(js_string_of(v));
+            }
         }
         if let Some(v) = ib.get("lastBackupAt").filter(|v| js_truthy(v)) {
             backup.last_backup_at = Some(js_string_of(v));
@@ -4275,13 +4457,29 @@ pub async fn restore_backup(raw: &Value) -> anyhow::Result<RestoreResult> {
         }
     }
     next_cfg.backup = Some(backup);
+    next_cfg
+}
 
-    let next = save_config(&next_cfg).await?;
+/// Restore config (+ optional events / openrouter / mirrors). Same file format
+/// as Gist.
+pub async fn restore_backup(raw: &Value) -> anyhow::Result<RestoreResult> {
+    if !is_xlab_backup(raw) {
+        anyhow::bail!("Invalid backup file (expected tokenlab format)");
+    }
 
+    // Bound the work before sanitizing (which allocates a typed row per item).
+    if raw.get("events").and_then(|e| e.as_array()).map_or(false, |a| a.len() > RESTORE_MAX_EVENTS) {
+        anyhow::bail!("Backup contains too many events (limit {})", RESTORE_MAX_EVENTS);
+    }
     let restored_events = raw.get("events").and_then(sanitize_events);
+    if restored_events.as_ref().map_or(false, |e| e.len() > RESTORE_MAX_EVENTS) {
+        anyhow::bail!("Backup contains too many events (limit {})", RESTORE_MAX_EVENTS);
+    }
     let events = restored_events.as_ref().map(|e| mark_imported_events(e));
     let openrouter_restored = restore_openrouter(raw.get("openrouter")).await?;
     let mirrors_restored = restore_mirrors(raw.get("mirrors")).await?;
+    // Config is applied last (under the config lock) so a failed validation leaves it untouched.
+    let next = update_config(|prev| Ok(build_restored_config(prev, raw))).await?;
     let raw_scope = raw.get("scope").and_then(|s| s.as_str());
     let scope = if raw_scope == Some("period-stats") {
         SCOPE_PERIOD_STATS
@@ -4439,6 +4637,7 @@ struct RollupAcc {
     output_tokens: f64,
     cache_read_tokens: f64,
     cache_write_tokens: f64,
+    cache_write_1h_tokens: f64,
     total_tokens: f64,
     estimated_cost: f64,
     event_count: f64,
@@ -4453,6 +4652,7 @@ fn add_to_rollup(row: &mut RollupAcc, e: &UsageEvent, ts: f64) {
     row.output_tokens += o;
     row.cache_read_tokens += cr;
     row.cache_write_tokens += cw;
+    row.cache_write_1h_tokens += n0(e.cache_write_1h_tokens).min(cw);
     let t = n0(e.total_tokens);
     row.total_tokens += if t != 0.0 { t } else { i + o + cr + cw };
     row.estimated_cost += cost_of(e);
@@ -4481,6 +4681,7 @@ fn rollup_acc_to_event(row: &RollupAcc, machine_id: &str) -> UsageEvent {
         output_tokens: row.output_tokens,
         cache_read_tokens: row.cache_read_tokens,
         cache_write_tokens: row.cache_write_tokens,
+        cache_write_1h_tokens: row.cache_write_1h_tokens,
         total_tokens: row.total_tokens,
         estimated_cost: Some(row.estimated_cost),
         currency: ("USD".to_string()).into(),
@@ -4498,6 +4699,13 @@ fn rollup_acc_to_event(row: &RollupAcc, machine_id: &str) -> UsageEvent {
 ///
 /// Timestamp = last event in bucket so rolling windows match source.
 pub fn build_gist_restore_rollups(events: &[UsageEvent], now_ms_val: f64, machine_id: Option<&str>) -> Vec<UsageEvent> {
+    build_gist_restore_rollups_tz(events, now_ms_val, machine_id, "UTC")
+}
+
+/// Like [`build_gist_restore_rollups`] but buckets hour/day keys in `tz` (the
+/// same zone the dashboard groups by), so a restored rollup lands on the same
+/// local day/hour as the live rows.
+pub fn build_gist_restore_rollups_tz(events: &[UsageEvent], now_ms_val: f64, machine_id: Option<&str>, tz: &str) -> Vec<UsageEvent> {
     // 8d of hourly covers rolling 7d without whole-day bleed at the window edge
     let hour_cutoff = now_ms_val - 8.0 * 86_400_000.0;
     let mut map: IndexMap<String, RollupAcc> = IndexMap::new();
@@ -4519,7 +4727,12 @@ pub fn build_gist_restore_rollups(events: &[UsageEvent], now_ms_val: f64, machin
         // Lowercase so case variants of the same model collapse into one rollup
         let model: Option<String> = normalize_model_name(e.model.as_deref()).map(|m| m.to_lowercase());
         let use_hour = ts >= hour_cutoff;
-        let iso = match to_iso_string(ts) {
+        let off = match tz {
+            "UTC" | "Etc/UTC" => 0.0,
+            "" | "local" => crate::util::local_offset_at_utc(ts),
+            z => crate::util::zone_offset_ms(ts, z).unwrap_or_else(|| crate::util::local_offset_at_utc(ts)),
+        };
+        let iso = match to_iso_string(ts + off) {
             Some(s) => s,
             None => continue,
         };
@@ -4546,6 +4759,7 @@ pub fn build_gist_restore_rollups(events: &[UsageEvent], now_ms_val: f64, machin
             output_tokens: 0.0,
             cache_read_tokens: 0.0,
             cache_write_tokens: 0.0,
+            cache_write_1h_tokens: 0.0,
             total_tokens: 0.0,
             estimated_cost: 0.0,
             event_count: 0.0,
@@ -4706,7 +4920,7 @@ pub async fn build_gist_full_backup(events: &[UsageEvent], opts: GistBackupOpts)
         _ => "local".to_string(),
     };
     let mid = resolve_mid(opts.machine_id.as_deref());
-    let local_rollups = build_gist_restore_rollups(events, now_ms(), Some(&mid));
+    let local_rollups = build_gist_restore_rollups_tz(events, now_ms(), Some(&mid), &tz);
     let merged_rollups = merge_multi_machine_gist_rollups(&local_rollups, opts.remote_events.as_deref(), Some(&mid));
     // periodStats from merged rollups = sum across all machines
     let period_stats = build_period_stats(&merged_rollups, Some(&tz));
@@ -4862,6 +5076,73 @@ pub async fn fetch_gist_backup_raw(token: &str, gist_id: &str) -> Option<Value> 
 /// (`Ok(None)`: no id/token, 404, no file, invalid content) from a transient
 /// failure (`Err`: network error, 401/403/429/5xx, failed raw_url fetch).
 pub async fn try_fetch_gist_backup_raw(token: &str, gist_id: &str) -> Result<Option<Value>, String> {
+    try_fetch_gist_backup_stamped(token, gist_id).await.map(|(v, _)| v)
+}
+
+/// Upper bound for any single Gist response body (API JSON or raw file).
+const GIST_FETCH_MAX_BYTES: usize = 100 * 1024 * 1024;
+
+/// Read a response body, failing instead of buffering more than `max` bytes.
+async fn read_body_capped(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = res.content_length() {
+        if len > max as u64 {
+            return Err(format!("response too large ({} bytes, limit {})", len, max));
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| err_msg(&e))? {
+        if buf.len() + chunk.len() > max {
+            return Err(format!("response exceeds the {} byte limit", max));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// A gist `raw_url` is only ever fetched (with the bearer token) from GitHub's
+/// own raw host over https.
+fn is_trusted_gist_raw_url(url: &str) -> bool {
+    match url.strip_prefix("https://") {
+        Some(rest) => {
+            let host = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+            host == "gist.githubusercontent.com" || host == "api.github.com"
+        }
+        None => false,
+    }
+}
+
+/// [`try_fetch_gist_backup_raw`] plus the gist's `updated_at` stamp (used to
+/// detect another machine writing between our read and our PATCH).
+pub async fn try_fetch_gist_backup_stamped(
+    token: &str,
+    gist_id: &str,
+) -> Result<(Option<Value>, Option<String>), String> {
+    let mut stamp: Option<String> = None;
+    let v = try_fetch_gist_backup_inner(token, gist_id, &mut stamp).await?;
+    Ok((v, stamp))
+}
+
+/// Cheap re-read of just the gist's `updated_at` (None when it cannot be read).
+async fn fetch_gist_stamp(token: &str, gist_id: &str) -> Option<String> {
+    let res = http_client()
+        .get(format!("https://api.github.com/gists/{}", encode_uri_component(gist_id)))
+        .headers(github_headers(token))
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let bytes = read_body_capped(res, GIST_FETCH_MAX_BYTES).await.ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("updated_at").and_then(|s| s.as_str()).map(|s| s.to_string())
+}
+
+async fn try_fetch_gist_backup_inner(
+    token: &str,
+    gist_id: &str,
+    stamp: &mut Option<String>,
+) -> Result<Option<Value>, String> {
     let gist_id = js_trim(gist_id).to_string();
     if gist_id.is_empty() || token.is_empty() {
         return Ok(None);
@@ -4882,7 +5163,9 @@ pub async fn try_fetch_gist_backup_raw(token: &str, gist_id: &str) -> Result<Opt
             }
             return Err(format!("HTTP {} fetching gist", code));
         }
-        let data: Value = res.json().await.map_err(|e| err_msg(&e))?;
+        let body = read_body_capped(res, GIST_FETCH_MAX_BYTES).await?;
+        let data: Value = serde_json::from_slice(&body).map_err(|e| err_msg(&e))?;
+        *stamp = data.get("updated_at").and_then(|s| s.as_str()).map(|s| s.to_string());
         let files = data.get("files").and_then(|f| f.as_object());
         let file = files.and_then(|f| f.get(GIST_BACKUP_FILENAME).or_else(|| f.values().next()));
         let file = match file {
@@ -4899,6 +5182,9 @@ pub async fn try_fetch_gist_backup_raw(token: &str, gist_id: &str) -> Result<Opt
         let raw_url = file.get("raw_url").filter(|u| js_truthy(u)).map(js_string_of);
         if truncated {
             if let Some(url) = raw_url {
+                if !is_trusted_gist_raw_url(&url) {
+                    return Err("gist raw_url points outside GitHub; refusing to fetch it".to_string());
+                }
                 let raw_res = client
                     .get(url)
                     .header("authorization", format!("Bearer {}", token))
@@ -4907,10 +5193,13 @@ pub async fn try_fetch_gist_backup_raw(token: &str, gist_id: &str) -> Result<Opt
                     .await
                     .map_err(|e| err_msg(&e))?;
                 if raw_res.status().is_success() {
-                    text = raw_res.text().await.map_err(|e| err_msg(&e))?;
+                    let raw_bytes = read_body_capped(raw_res, GIST_FETCH_MAX_BYTES).await?;
+                    text = String::from_utf8(raw_bytes).map_err(|_| "gist raw content is not valid UTF-8".to_string())?;
                 } else {
                     return Err(format!("HTTP {} fetching gist raw_url", raw_res.status().as_u16()));
                 }
+            } else {
+                return Err("gist backup content is truncated and has no raw_url".to_string());
             }
         }
         if text.is_empty() {
@@ -4919,12 +5208,16 @@ pub async fn try_fetch_gist_backup_raw(token: &str, gist_id: &str) -> Result<Opt
         let raw: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => {
-                // Corrupt remote content: nothing to merge; a fresh upload repairs it.
+                // Corrupt remote content: do NOT treat as "no remote", an upload
+                // would replace other machines' rollups with local-only data.
                 log_error(&format!("fetchGistBackup: invalid JSON in gist: {}", e));
-                return Ok(None);
+                return Err(format!("remote gist backup is not valid JSON: {}", e));
             }
         };
         if !is_xlab_backup(&raw) {
+            if file.get("filename").and_then(|f| f.as_str()) == Some(GIST_BACKUP_FILENAME) {
+                return Err("remote gist backup file has an unexpected format".to_string());
+            }
             return Ok(None);
         }
         Ok(Some(raw))
@@ -5014,6 +5307,9 @@ fn machines_log(meta: Option<&BackupMeta>) -> String {
 /// Multi-machine: downloads the existing Gist first, keeps other hosts' rollups,
 /// replaces this host's slice, periodStats = sum of all machines.
 pub async fn upload_backup_to_gist(opts: UploadOpts) -> anyhow::Result<UploadResult> {
+    // Serialize local uploads (manual + timer) so read-merge-PATCH cannot interleave.
+    static GIST_UPLOAD_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+    let _guard = GIST_UPLOAD_LOCK.lock().await;
     log("uploadBackupToGist called");
     log(&format!(
         "Options gistId: {} public: {} saveToken: {} events: {}",
@@ -5048,90 +5344,112 @@ pub async fn upload_backup_to_gist(opts: UploadOpts) -> anyhow::Result<UploadRes
         })
         .unwrap_or_default();
 
-    // Multi-machine: pull remote before overwrite
-    let mut remote: Option<Value> = None;
-    if !prev_id.is_empty() {
-        remote = match try_fetch_gist_backup_raw(&token, &prev_id).await {
-            Ok(v) => v,
-            Err(e) => {
-                log_error(&format!("uploadBackupToGist: could not read existing Gist: {}", e));
-                anyhow::bail!(
-                    "Could not read the existing Gist ({}); upload aborted to avoid overwriting other machines' data. Try again later.",
-                    e
-                );
+    let mut attempt = 0u32;
+    let (backup, scope, content, size) = loop {
+        attempt += 1;
+        // Multi-machine: pull remote before overwrite
+        let mut remote: Option<Value> = None;
+        let mut remote_stamp: Option<String> = None;
+        if !prev_id.is_empty() {
+            match try_fetch_gist_backup_stamped(&token, &prev_id).await {
+                Ok((v, st)) => {
+                    remote = v;
+                    remote_stamp = st;
+                }
+                Err(e) => {
+                    log_error(&format!("uploadBackupToGist: could not read existing Gist: {}", e));
+                    anyhow::bail!(
+                        "Could not read the existing Gist ({}); upload aborted to avoid overwriting other machines' data. Try again later.",
+                        e
+                    );
+                }
             }
-        };
-        if let Some(r) = &remote {
-            let n = r.get("events").and_then(|e| e.as_array()).map_or(0, |a| a.len());
-            let machines = r
-                .get("meta")
-                .and_then(|m| {
-                    m.get("machines")
-                        .and_then(|a| a.as_array())
-                        .filter(|a| !a.is_empty())
-                        .map(|a| a.iter().map(js_string_of).collect::<Vec<_>>().join(","))
-                        .or_else(|| m.get("machineId").filter(|v| js_truthy(v)).map(js_string_of))
-                })
-                .unwrap_or_else(|| "?".to_string());
-            log(&format!("Fetched remote Gist for merge: events= {} machines= {}", n, machines));
+            if let Some(r) = &remote {
+                let n = r.get("events").and_then(|e| e.as_array()).map_or(0, |a| a.len());
+                let machines = r
+                    .get("meta")
+                    .and_then(|m| {
+                        m.get("machines")
+                            .and_then(|a| a.as_array())
+                            .filter(|a| !a.is_empty())
+                            .map(|a| a.iter().map(js_string_of).collect::<Vec<_>>().join(","))
+                            .or_else(|| m.get("machineId").filter(|v| js_truthy(v)).map(js_string_of))
+                    })
+                    .unwrap_or_else(|| "?".to_string());
+                log(&format!("Fetched remote Gist for merge: events= {} machines= {}", n, machines));
+            }
         }
-    }
 
-    // Period-stats (by model + agent) when we have the event cache
-    let (backup, scope): (XlabBackup, &'static str) = match &opts.events {
-        Some(events) => {
-            let remote_events = remote.as_ref().and_then(|r| r.get("events")).and_then(sanitize_events);
-            let remote_config = remote
-                .as_ref()
-                .and_then(|r| r.get("config"))
-                .map(portable_config_from_value);
-            (
-                build_gist_full_backup(
-                    events,
-                    GistBackupOpts {
-                        remote_events,
-                        machine_id: None,
-                        remote_config,
-                    },
+        // Period-stats (by model + agent) when we have the event cache
+        let (backup, scope): (XlabBackup, &'static str) = match &opts.events {
+            Some(events) => {
+                let remote_events = remote.as_ref().and_then(|r| r.get("events")).and_then(sanitize_events);
+                let remote_config = remote
+                    .as_ref()
+                    .and_then(|r| r.get("config"))
+                    .map(portable_config_from_value);
+                (
+                    build_gist_full_backup(
+                        events,
+                        GistBackupOpts {
+                            remote_events,
+                            machine_id: None,
+                            remote_config,
+                        },
+                    )
+                    .await,
+                    SCOPE_PERIOD_STATS,
                 )
-                .await,
-                SCOPE_PERIOD_STATS,
-            )
+            }
+            None => (
+                build_settings_backup(Some(&SettingsBackupOpts {
+                    event_count_hint: opts.event_count_hint,
+                    note: Some(
+                        "Settings only \u{2014} no usage cache available at upload time; Rescan then backup again"
+                            .to_string(),
+                    ),
+                })),
+                SCOPE_SETTINGS,
+            ),
+        };
+        {
+            let m = backup.meta.as_ref();
+            log(&format!(
+                "Backup built, scope: {} sourceEvents: {} rollups: {} models: {} agents: {} machines: {}",
+                scope,
+                m.and_then(|m| m.source_event_count).map_or("0".to_string(), js_num_to_string),
+                backup.events.as_ref().map_or(0, |e| e.len()),
+                m.and_then(|m| m.model_count).map_or("0".to_string(), js_num_to_string),
+                m.and_then(|m| m.agent_count).map_or("0".to_string(), js_num_to_string),
+                machines_log(m)
+            ));
         }
-        None => (
-            build_settings_backup(Some(&SettingsBackupOpts {
-                event_count_hint: opts.event_count_hint,
-                note: Some(
-                    "Settings only \u{2014} no usage cache available at upload time; Rescan then backup again"
-                        .to_string(),
-                ),
-            })),
-            SCOPE_SETTINGS,
-        ),
-    };
-    {
-        let m = backup.meta.as_ref();
-        log(&format!(
-            "Backup built, scope: {} sourceEvents: {} rollups: {} models: {} agents: {} machines: {}",
-            scope,
-            m.and_then(|m| m.source_event_count).map_or("0".to_string(), js_num_to_string),
-            backup.events.as_ref().map_or(0, |e| e.len()),
-            m.and_then(|m| m.model_count).map_or("0".to_string(), js_num_to_string),
-            m.and_then(|m| m.agent_count).map_or("0".to_string(), js_num_to_string),
-            machines_log(m)
-        ));
-    }
 
-    // Compact JSON (no pretty-print)
-    let content = serde_json::to_string(&backup)?;
-    let size = content.len();
-    if size > GIST_MAX_BYTES {
-        anyhow::bail!(
-            "Period-stats backup is {}MB (limit ~{}MB). Use Export full download instead, or reduce history.",
-            js_num_to_string(js_round(size as f64 / 1024.0 / 1024.0)),
-            js_num_to_string(js_round(GIST_MAX_BYTES as f64 / 1024.0 / 1024.0)),
-        );
-    }
+        // Compact JSON (no pretty-print)
+        let content = serde_json::to_string(&backup)?;
+        let size = content.len();
+        if size > GIST_MAX_BYTES {
+            anyhow::bail!(
+                "Period-stats backup is {}MB (limit ~{}MB). Use Export full download instead, or reduce history.",
+                js_num_to_string(js_round(size as f64 / 1024.0 / 1024.0)),
+                js_num_to_string(js_round(GIST_MAX_BYTES as f64 / 1024.0 / 1024.0)),
+            );
+        }
+        // Another machine may have written the gist while we were building: GitHub
+        // has no conditional PATCH, so re-read the stamp right before writing and
+        // redo the merge (at most 3 times) when it moved.
+        if !prev_id.is_empty() && remote_stamp.is_some() {
+            let now_stamp = fetch_gist_stamp(&token, &prev_id).await;
+            if now_stamp.is_some() && now_stamp != remote_stamp {
+                if attempt < 3 {
+                    log("uploadBackupToGist: gist changed while merging; re-reading");
+                    continue;
+                }
+                anyhow::bail!("The Gist keeps changing on another machine; upload aborted to avoid overwriting it. Try again.");
+            }
+        }
+        break (backup, scope, content, size);
+    };
 
     let filename = GIST_BACKUP_FILENAME;
     let meta_ref = backup.meta.as_ref();
@@ -5242,16 +5560,25 @@ pub async fn upload_backup_to_gist(opts: UploadOpts) -> anyhow::Result<UploadRes
         updated,
     };
 
-    let mut cfg = load_config().await;
-    let mut b = cfg.backup.clone().unwrap_or_default();
-    b.gist_id = Some(gist.id.clone());
-    b.gist_url = Some(gist.html_url.clone());
-    b.last_backup_at = Some(backup.exported_at.clone());
-    if opts.save_token && !token.is_empty() {
-        b.github_token = Some(token.clone());
+    // Read-modify-write under the config lock so a concurrent settings PUT or
+    // restore cannot be overwritten with a stale snapshot.
+    {
+        let (gid, gurl, last) = (gist.id.clone(), gist.html_url.clone(), backup.exported_at.clone());
+        let tok = if opts.save_token && !token.is_empty() { Some(token.clone()) } else { None };
+        update_config(move |prev| {
+            let mut cfg = prev.clone();
+            let mut b = cfg.backup.clone().unwrap_or_default();
+            b.gist_id = Some(gid);
+            b.gist_url = Some(gurl);
+            b.last_backup_at = Some(last);
+            if let Some(t) = tok {
+                b.github_token = Some(t);
+            }
+            cfg.backup = Some(b);
+            Ok(cfg)
+        })
+        .await?;
     }
-    cfg.backup = Some(b);
-    save_config(&cfg).await?;
     // Prevent legacy xlab-token config from resurrecting a deleted gistId on restart
     sync_legacy_gist_meta(
         Some(gist.id.clone()),
@@ -5341,17 +5668,25 @@ pub async fn download_backup_from_gist(token: Option<&str>, gist_id: Option<&str
     log(&format!("Backup restored, scope: {}", restored.scope));
 
     // Save gist metadata to config if not present
-    let mut cfg = load_config().await;
-    let has_id = cfg
-        .backup
-        .as_ref()
-        .and_then(|b| b.gist_id.as_deref())
-        .map_or(false, |s| !s.is_empty());
-    if !has_id {
-        let mut b = cfg.backup.clone().unwrap_or_default();
-        b.gist_id = Some(gist_id.clone());
-        cfg.backup = Some(b);
-        save_config(&cfg).await?;
+    let gid = gist_id.clone();
+    let saved = std::sync::atomic::AtomicBool::new(false);
+    update_config(|prev| {
+        let has_id = prev
+            .backup
+            .as_ref()
+            .and_then(|b| b.gist_id.as_deref())
+            .map_or(false, |s| !s.is_empty());
+        let mut cfg = prev.clone();
+        if !has_id {
+            let mut b = cfg.backup.clone().unwrap_or_default();
+            b.gist_id = Some(gid.clone());
+            cfg.backup = Some(b);
+            saved.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(cfg)
+    })
+    .await?;
+    if saved.load(std::sync::atomic::Ordering::SeqCst) {
         log("Saved gist metadata to config");
     }
 
@@ -5552,6 +5887,25 @@ pub async fn try_auto_daily_gist_backup(events: &[UsageEvent]) -> AutoDailyGistR
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn daily_gist_row_supersedes_older_hour_rows_of_same_day() {
+        let mk = |id: &str, ts: &str, sp: &str| UsageEvent {
+            source_path: sp.to_string().into(),
+            ..ev(id, ts, "m", 10.0, 1.0)
+        };
+        let rows = vec![
+            mk("h1", "2026-11-01T05:00:00.000Z", "backup:gist-hour:A"),
+            mk("d1", "2026-11-01T23:00:00.000Z", "backup:gist-daily:A"),
+            mk("h2", "2026-11-02T05:00:00.000Z", "backup:gist-hour:A"),
+            // straddling day: daily row ends before the hour row, both kept
+            mk("d3", "2026-11-03T01:00:00.000Z", "backup:gist-daily:A"),
+            mk("h3", "2026-11-03T05:00:00.000Z", "backup:gist-hour:A"),
+        ];
+        let out = drop_superseded_gist_hour_rows_owned(rows);
+        let ids: Vec<String> = out.iter().map(|e| e.id.to_str().to_string()).collect();
+        assert_eq!(ids, ["d1", "h2", "d3", "h3"]);
+    }
 
     fn ev(id: &str, ts: &str, model: &str, tokens: f64, cost: f64) -> UsageEvent {
         UsageEvent {

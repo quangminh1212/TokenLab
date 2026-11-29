@@ -9,7 +9,7 @@
 
 use crate::agents::shared::env::{path_env, unique};
 use crate::agents::shared::usage_fields::{
-    extract_model, extract_timestamp, extract_token_buckets, resolve_span_ms, split_usage_row, SplittableUsage,
+    extract_model, extract_timestamp, extract_token_buckets, resolve_span_ms, split_usage_row, SplittableUsage, TokenBuckets,
 };
 use crate::agents::{parse_fn, AgentModule};
 use crate::pricing::{apply_pricing, apply_pricing_with};
@@ -357,7 +357,7 @@ async fn parse_hermes_json_file(file: &str) -> Vec<UsageEvent> {
         let idx_s = idx.to_string();
         let usage = co(r, &["usage", "token_usage"]).unwrap_or(r);
         let workspace = str_of(r, "cwd").map(|s| s.to_string());
-        match extract_token_buckets(Some(usage)) {
+        match extract_token_buckets(Some(usage)).map(TokenBuckets::net) {
             None => {
                 let input_tokens = numco(r, &["input_tokens", "total_input_tokens", "prompt_tokens"]);
                 let output_tokens = numco(r, &["output_tokens", "total_output_tokens", "completion_tokens"]);
@@ -434,10 +434,7 @@ fn parse_hermes_sqlite_blocking(db_path: &str, skip: Option<&HashSet<String>>) -
     let mut events: Vec<UsageEvent> = Vec::new();
     let mut session_ids: Vec<String> = Vec::new();
     // SQLite unavailable or locked db: skip.
-    let conn = match rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    let conn = match super::shared::open_readonly(db_path) {
         Ok(c) => c,
         Err(_) => return (events, session_ids),
     };
@@ -881,7 +878,7 @@ fn read_messages_usage(conn: &rusqlite::Connection, db_path: &str, msg_table: &s
     let mut i = 0usize;
     for row in &rows {
         i += 1;
-        let Some(b) = extract_token_buckets(Some(row)) else { continue };
+        let Some(b) = extract_token_buckets(Some(row)).map(TokenBuckets::net) else { continue };
         let (i_s, in_s) = (i.to_string(), js_num_to_string(b.input_tokens));
         let mut ev = base_event(
             stable_id(&["hermes", db_path, "msg", i_s.as_str(), in_s.as_str()]),

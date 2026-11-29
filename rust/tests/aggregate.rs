@@ -329,6 +329,7 @@ fn aggregate_by_model_merges_case_variants_into_one_lowercase_key() {
 
 #[test]
 fn rpm_by_group_reports_each_hours_peak_minute() {
+    tokenlab::aggregate::set_bucket_tz_override(Some("UTC"));
     let events = vec![
         live("h2a", "2026-07-28T02:00:10.000Z", 1.0),
         live("h2b", "2026-07-28T02:04:50.000Z", 1.0),
@@ -346,6 +347,7 @@ fn rpm_by_group_reports_each_hours_peak_minute() {
 
 #[test]
 fn rollups_never_contribute_to_peak_rpm_but_do_inflate_the_requests_column() {
+    tokenlab::aggregate::set_bucket_tz_override(Some("UTC"));
     let events = vec![
         live("real", "2026-07-28T05:00:10.000Z", 1.0),
         UsageEvent { estimated: Some(true), ..live("rollup", "2026-07-28T05:30:00.000Z", 50.0) },
@@ -428,4 +430,17 @@ fn agent_model_rpm_is_scoped_per_group_so_a_burst_is_not_diluted() {
     let stats = agg(&events, GroupBy::Agent, SortBy::Cost);
     assert_eq!(stats.groups.iter().find(|g| g.key == "cursor").and_then(|g| g.rpm), Some(8.0));
     assert_eq!(stats.groups.iter().find(|g| g.key == "grok").and_then(|g| g.rpm), Some(1.0));
+}
+
+#[test]
+fn unparsable_and_future_timestamps_are_handled_consistently() {
+    tokenlab::aggregate::set_bucket_tz_override(Some("UTC"));
+    let events = vec![
+        live("bad", "garbage", 1.0),
+        live("ok", "2026-07-28T05:00:10.000Z", 1.0),
+        live("future", "2099-01-01T00:00:00.000Z", 1.0),
+    ];
+    let by_day = agg(&events, GroupBy::Day, SortBy::Tokens);
+    assert!(by_day.groups.iter().all(|g| !g.key.starts_with("1970") && g.key != "unknown"));
+    assert_eq!(by_day.totals.event_count, 2.0);
 }

@@ -26,7 +26,7 @@ use std::sync::Arc;
 /// tokens land in: `reprice_events` re-derives cost from the tokens already in
 /// the cache and never re-runs the parser, so only the full rescan the version
 /// change schedules repairs a wrong split.
-pub const RATES_VERSION: f64 = 11.0;
+pub const RATES_VERSION: f64 = 13.0;
 
 /// Bundled offline rates (USD per 1M tokens), in the same order as the TS table
 /// (insertion order matters for tie-breaking in [`resolve_model_key`]).
@@ -69,6 +69,9 @@ pub static BUNDLED_RATES: Lazy<IndexMap<String, ModelRate>> = Lazy::new(|| {
     ("claude-sonnet-4-6-thinking", ModelRate { input_per_1m: 3.0, output_per_1m: 15.0, cache_read_per_1m: Some(0.3), cache_write_per_1m: Some(3.75), ..Default::default() }),
     ("claude-3-5-sonnet", ModelRate { input_per_1m: 3.0, output_per_1m: 15.0, cache_read_per_1m: Some(0.3), cache_write_per_1m: Some(3.75), ..Default::default() }),
     // Haiku
+    ("claude-3-haiku", ModelRate { input_per_1m: 0.25, output_per_1m: 1.25, cache_read_per_1m: Some(0.03), cache_write_per_1m: Some(0.3), ..Default::default() }),
+    ("claude-3-opus", ModelRate { input_per_1m: 15.0, output_per_1m: 75.0, cache_read_per_1m: Some(1.5), cache_write_per_1m: Some(18.75), ..Default::default() }),
+    ("claude-opus-4.1", ModelRate { input_per_1m: 15.0, output_per_1m: 75.0, cache_read_per_1m: Some(1.5), cache_write_per_1m: Some(18.75), ..Default::default() }),
     ("claude-3-5-haiku", ModelRate { input_per_1m: 0.8, output_per_1m: 4.0, cache_read_per_1m: Some(0.08), cache_write_per_1m: Some(1.0), ..Default::default() }),
     ("claude-haiku-4", ModelRate { input_per_1m: 1.0, output_per_1m: 5.0, cache_read_per_1m: Some(0.1), cache_write_per_1m: Some(1.25), ..Default::default() }),
     ("claude-haiku-4.5", ModelRate { input_per_1m: 1.0, output_per_1m: 5.0, cache_read_per_1m: Some(0.1), cache_write_per_1m: Some(1.25), ..Default::default() }),
@@ -427,7 +430,63 @@ fn norm_lower(model: Option<&str>) -> String {
     js_trim(&base).to_lowercase()
 }
 
+/// True when `raw` continues the Claude family key `kl` with another version
+/// number (`claude-opus-4` + `.9`): the key is then a different, unknown model,
+/// not a match. A trailing 8-digit date is not a version.
+fn claude_version_mismatch(raw: &str, kl: &str) -> bool {
+    if !kl.starts_with("claude-") {
+        return false;
+    }
+    let pos = match raw.find(kl) {
+        Some(p) => p,
+        None => return false,
+    };
+    let rest = &raw[pos + kl.len()..];
+    let b = rest.as_bytes();
+    if b.len() < 2 || !matches!(b[0], b'.' | b'-' | b'_') || !b[1].is_ascii_digit() {
+        return false;
+    }
+    let digits = b[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+    digits <= 2
+}
+
+/// True when `raw` continues the (non-Claude) key `kl` with a variant token
+/// (`gpt-4.1` + `-nano`, `grok-4` + `.20`): a different, unknown model whose
+/// price is only a guess. Dates, numbers and well-known suffixes are fine.
+fn unknown_variant_suffix(raw: &str, kl: &str) -> bool {
+    let pos = match raw.find(kl) {
+        Some(p) => p,
+        None => return false,
+    };
+    let rest = &raw[pos + kl.len()..];
+    let b = rest.as_bytes();
+    if b.len() < 2 || !matches!(b[0], b'.' | b'-' | b'_' | b':' | b'/' | b' ') {
+        return false;
+    }
+    if b[0] == b'.' && b[1].is_ascii_digit() {
+        return true;
+    }
+    let tok: &str = rest[1..]
+        .split(|c: char| matches!(c, '.' | '-' | '_' | ':' | '/' | ' ' | '@'))
+        .next()
+        .unwrap_or("");
+    if tok.is_empty() || tok.bytes().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    !matches!(
+        tok,
+        "latest" | "thinking" | "preview" | "high" | "medium" | "low" | "xhigh" | "minimal" | "none" | "max"
+            | "fast" | "free" | "exp" | "experimental" | "beta" | "instruct" | "reasoning" | "non"
+    )
+}
+
 fn resolve_model_key_with(custom: &CustomRates, model: Option<&str>) -> Option<String> {
+    resolve_model_key_ex(custom, model).map(|(k, _)| k)
+}
+
+/// Like [`resolve_model_key_with`]; the flag is true when the key is only a
+/// family guess for an unknown version (priced as the latest tier, estimated).
+fn resolve_model_key_ex(custom: &CustomRates, model: Option<&str>) -> Option<(String, bool)> {
     let model = model.filter(|m| !m.is_empty())?;
     let raw = norm_lower(Some(model));
     if raw.is_empty() {
@@ -435,13 +494,13 @@ fn resolve_model_key_with(custom: &CustomRates, model: Option<&str>) -> Option<S
     }
 
     if custom.contains_key(&raw) {
-        return Some(raw);
+        return Some((raw, false));
     }
     if let Some(a) = alias_for(&raw) {
-        return Some(a.to_string());
+        return Some((a.to_string(), false));
     }
     if BUNDLED_RATES.contains_key(&raw) {
-        return Some(raw);
+        return Some((raw, false));
     }
 
     // Longest bundled/custom key contained in model name (min length 5 to avoid "gpt"->"gpt-4.1")
@@ -456,27 +515,34 @@ fn resolve_model_key_with(custom: &CustomRates, model: Option<&str>) -> Option<S
     for k in keys {
         let kl = k.to_lowercase();
         if raw == kl {
-            return Some(k.to_string());
+            return Some((k.to_string(), false));
         }
-        if js_len(&kl) >= 5 && (raw.contains(&kl) || raw_dashed.contains(&kl)) {
-            return Some(k.to_string());
+        if js_len(&kl) >= 5
+            && (raw.contains(&kl) || raw_dashed.contains(&kl))
+            && !(claude_version_mismatch(&raw, &kl) || claude_version_mismatch(&raw_dashed, &kl))
+        {
+            let variant = !custom.contains_key(k)
+                && !kl.starts_with("claude-")
+                && (unknown_variant_suffix(&raw, &kl) || unknown_variant_suffix(&raw_dashed, &kl));
+            return Some((k.to_string(), variant));
         }
     }
 
     // Family heuristics (only with enough signal)
     let has = |s: &str| raw.contains(s);
-    let some = |s: &str| Some(s.to_string());
+    let some = |s: &str| Some((s.to_string(), false));
+    let guess = |s: &str| Some((s.to_string(), true));
     if has("claude") && has("sonnet") && has("lite") {
         return some("claude-sonnet-4.5-lite");
     }
     if has("claude") && has("sonnet") {
-        return some("claude-sonnet-4");
+        return guess("claude-sonnet-4.6");
     }
     if has("claude") && has("opus") {
-        return some("claude-opus-4");
+        return guess("claude-opus-4.8");
     }
     if has("claude") && has("haiku") {
-        return some("claude-3-5-haiku");
+        return guess("claude-haiku-4.5");
     }
     if has("gpt-5.5") {
         return some("gpt-5.5");
@@ -576,7 +642,10 @@ fn compute_rate(custom: &CustomRates, model: Option<&str>) -> RateLookup {
             }
         }
     }
-    let key = resolve_model_key_with(custom, model);
+    let (key, family_guess) = match resolve_model_key_ex(custom, model) {
+        Some((k, g)) => (Some(k), g),
+        None => (None, false),
+    };
     if let Some(k) = &key {
         if let Some(r) = custom.get(&k.to_lowercase()) {
             return RateLookup { key: key.clone(), rate: r.clone(), source: RateSource::Custom };
@@ -614,7 +683,7 @@ fn compute_rate(custom: &CustomRates, model: Option<&str>) -> RateLookup {
     }
 
     if let (Some(k), Some(b)) = (&key, bundle_rate) {
-        let rate = if use_paid_bundle_for_free_route {
+        let rate = if use_paid_bundle_for_free_route || family_guess {
             ModelRate { estimated: Some(true), ..b.clone() }
         } else {
             b.clone()
@@ -688,8 +757,30 @@ pub fn price_cost_parts(
     cache_write_tokens: f64,
     actual_total: Option<f64>,
 ) -> CostParts {
+    price_cost_parts_1h(model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, 0.0, actual_total)
+}
+
+/// [`price_cost_parts`] with the 1-hour ephemeral cache-write bucket (a subset of
+/// `cache_write_tokens`, billed at 2x the input rate instead of the 5-minute rate).
+pub fn price_cost_parts_1h(
+    model: Option<&str>,
+    input_tokens: f64,
+    output_tokens: f64,
+    cache_read_tokens: f64,
+    cache_write_tokens: f64,
+    cache_write_1h_tokens: f64,
+    actual_total: Option<f64>,
+) -> CostParts {
     let lookup = get_rate_arc(model);
-    price_cost_parts_with_rate(&lookup.rate, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, actual_total)
+    price_cost_parts_with_rate_1h(
+        &lookup.rate,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cache_write_1h_tokens,
+        actual_total,
+    )
 }
 
 pub fn price_cost_parts_with_rate(
@@ -698,6 +789,21 @@ pub fn price_cost_parts_with_rate(
     output_tokens: f64,
     cache_read_tokens: f64,
     cache_write_tokens: f64,
+    actual_total: Option<f64>,
+) -> CostParts {
+    price_cost_parts_with_rate_1h(rate, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, 0.0, actual_total)
+}
+
+/// Anthropic bills 1-hour ephemeral cache writes at 2x the base input rate.
+const CACHE_WRITE_1H_INPUT_MULT: f64 = 2.0;
+
+pub fn price_cost_parts_with_rate_1h(
+    rate: &ModelRate,
+    input_tokens: f64,
+    output_tokens: f64,
+    cache_read_tokens: f64,
+    cache_write_tokens: f64,
+    cache_write_1h_tokens: f64,
     actual_total: Option<f64>,
 ) -> CostParts {
     // xAI long-context: prompt (input + cache read) >= threshold -> 2x all rates for the request
@@ -709,10 +815,15 @@ pub fn price_cost_parts_with_rate(
     let in_rate = rate.input_per_1m * long_mult;
     let out_rate = rate.output_per_1m * long_mult;
     let cache_read_rate = rate.cache_read_per_1m.unwrap_or(rate.input_per_1m * 0.1) * long_mult;
-    let cache_write_rate = rate.cache_write_per_1m.unwrap_or(rate.input_per_1m * 1.25) * long_mult;
+    let cache_write_rate = rate.cache_write_per_1m.unwrap_or(rate.input_per_1m * 1.0) * long_mult;
     let input_cost = (input_tokens * in_rate) / 1_000_000.0;
     let output_cost = (output_tokens * out_rate) / 1_000_000.0;
-    let cache_cost = (cache_read_tokens * cache_read_rate + cache_write_tokens * cache_write_rate) / 1_000_000.0;
+    let cw_1h = or_zero(cache_write_1h_tokens).min(or_zero(cache_write_tokens)).max(0.0);
+    let cache_write_1h_rate = rate.input_per_1m * CACHE_WRITE_1H_INPUT_MULT * long_mult;
+    let cache_cost = (cache_read_tokens * cache_read_rate
+        + (cache_write_tokens - cw_1h) * cache_write_rate
+        + cw_1h * cache_write_1h_rate)
+        / 1_000_000.0;
     let table_total = input_cost + output_cost + cache_cost;
     if let Some(actual) = actual_total {
         if actual.is_finite() && table_total > 1e-15 && (actual - table_total).abs() > 1e-12 {
@@ -723,6 +834,22 @@ pub fn price_cost_parts_with_rate(
                 output_cost: output_cost * s,
                 table_total,
             };
+        }
+    }
+    if let Some(actual) = actual_total {
+        // Zero-rate table but a real router cost: attribute it to tokens so the split sums to the total.
+        if actual.is_finite() && actual > 1e-15 && table_total <= 1e-15 {
+            let (i, o, c) = (or_zero(input_tokens), or_zero(output_tokens), or_zero(cache_read_tokens) + or_zero(cache_write_tokens));
+            let sum = i + o + c;
+            if sum > 0.0 {
+                return CostParts {
+                    input_cost: actual * i / sum,
+                    cache_cost: actual * c / sum,
+                    output_cost: actual * o / sum,
+                    table_total,
+                };
+            }
+            return CostParts { input_cost: 0.0, cache_cost: 0.0, output_cost: actual, table_total };
         }
     }
     CostParts { input_cost, cache_cost, output_cost, table_total }
@@ -744,12 +871,32 @@ pub fn price_tokens(
     cache_write_tokens: f64,
     currency: &str,
 ) -> PricedTokens {
+    price_tokens_1h(model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, 0.0, currency)
+}
+
+/// [`price_tokens`] with the 1-hour ephemeral cache-write bucket.
+pub fn price_tokens_1h(
+    model: Option<&str>,
+    input_tokens: f64,
+    output_tokens: f64,
+    cache_read_tokens: f64,
+    cache_write_tokens: f64,
+    cache_write_1h_tokens: f64,
+    currency: &str,
+) -> PricedTokens {
     let lookup = get_rate_arc(model);
     let rate = &lookup.rate;
     let source = lookup.source;
-    let cost =
-        price_cost_parts_with_rate(rate, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, None)
-            .table_total;
+    let cost = price_cost_parts_with_rate_1h(
+        rate,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cache_write_1h_tokens,
+        None,
+    )
+    .table_total;
     if input_tokens + output_tokens + cache_read_tokens + cache_write_tokens == 0.0 {
         return PricedTokens {
             estimated_cost: 0.0,
@@ -794,11 +941,10 @@ pub fn apply_pricing_with(partial: UsageEvent, router_cost: Option<f64>) -> Usag
     // Single config read: this runs once per event across the whole dataset.
     let cfg = get_config_sync();
     let pricing_cfg = cfg.pricing.as_ref();
-    let currency = pricing_cfg
-        .and_then(|p| p.currency.clone())
-        .filter(|c| !c.is_empty())
-        .or_else(|| (Some(partial.currency.clone()).filter(|c| !c.is_empty())).map(|s| s.to_string()))
-        .unwrap_or_else(|| "USD".to_string());
+    // All bundled/custom rates and router costs are USD and there is no FX
+    // conversion, so a configured non-USD label would relabel USD numbers (and
+    // the aggregates always report USD). Events are always USD.
+    let currency = "USD".to_string();
     let prefer_router = pricing_cfg.and_then(|p| p.prefer_router_cost) != Some(false);
     let router_cost = match router_cost.filter(|c| c.is_finite()) {
         Some(c) => Some(c),
@@ -843,12 +989,13 @@ pub fn apply_pricing_with(partial: UsageEvent, router_cost: Option<f64>) -> Usag
         }
     }
 
-    let priced = price_tokens(
+    let priced = price_tokens_1h(
         partial.model.as_deref(),
         partial.input_tokens,
         partial.output_tokens,
         partial.cache_read_tokens,
         partial.cache_write_tokens,
+        partial.cache_write_1h_tokens,
         &currency,
     );
     UsageEvent {
@@ -864,7 +1011,7 @@ pub fn apply_pricing_with(partial: UsageEvent, router_cost: Option<f64>) -> Usag
 /// - `force_table`: ignore sticky router costs — always use bundled + custom rates
 /// - default: custom-rated models use table; others keep previous positive cost
 ///
-/// As in TS, `machineScope` is not carried through.
+/// `machine_scope` is carried through so foreign-machine rows stay separate.
 pub fn reprice_events(events: &[UsageEvent], force_table: bool) -> Vec<UsageEvent> {
     let cfg = get_config_sync();
     let custom = custom_rates_of(&cfg);
@@ -873,7 +1020,17 @@ pub fn reprice_events(events: &[UsageEvent], force_table: bool) -> Vec<UsageEven
         .map(|e| {
             let norm = norm_lower(e.model.as_deref());
             let has_custom = !norm.is_empty() && custom.contains_key(&norm);
-            let use_table = force_table || has_custom || e.estimated_cost.unwrap_or(0.0) <= 0.0;
+            // Rows priced from a fallback rate (unknown model / estimated rate) are
+            // never router-priced: re-resolve them from the table so the status is
+            // kept honest and a newly available rate is picked up.
+            let table_priced_fallback = e.cost_parity_gap != Some(true)
+                && match e.pricing_status {
+                    PricingStatus::UnknownModel => true,
+                    PricingStatus::Estimated => e.estimated != Some(true),
+                    _ => false,
+                };
+            let use_table =
+                force_table || has_custom || table_priced_fallback || e.estimated_cost.unwrap_or(0.0) <= 0.0;
             // A `costParityGap` row never had a table price: `e.estimated_cost` IS the
             // gateway figure, so it is carried through even when the table is forced.
             let router_cost = if !use_table || e.cost_parity_gap == Some(true) { e.estimated_cost } else { None };
@@ -887,6 +1044,8 @@ pub fn reprice_events(events: &[UsageEvent], force_table: bool) -> Vec<UsageEven
                     output_tokens: e.output_tokens,
                     cache_read_tokens: e.cache_read_tokens,
                     cache_write_tokens: e.cache_write_tokens,
+                    cache_write_1h_tokens: e.cache_write_1h_tokens,
+                    machine_scope: e.machine_scope.clone(),
                     workspace: e.workspace.clone(),
                     source_path: e.source_path.clone(),
                     estimated: e.estimated,
@@ -962,13 +1121,51 @@ pub fn list_pricing_catalog(models: &[String]) -> Vec<CatalogRow> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_family_fallbacks_pick_the_right_tier() {
+        let r = get_rate_for_model(Some("claude-3-haiku-20240307")).rate;
+        assert_eq!(r.input_per_1m, 0.25);
+        let r = get_rate_for_model(Some("claude-opus-4-9")).rate;
+        assert_eq!(r.input_per_1m, 5.0);
+        assert_eq!(r.estimated, Some(true));
+        let r = get_rate_for_model(Some("claude-opus-4-1-20250805")).rate;
+        assert_eq!(r.input_per_1m, 15.0);
+    }
+
+    #[test]
+    fn reprice_keeps_unknown_model_status() {
+        let e = UsageEvent {
+            id: "u".into(),
+            model: Some("totally-unknown-model-xyz".into()),
+            input_tokens: 1000.0,
+            output_tokens: 1000.0,
+            estimated_cost: Some(0.5),
+            pricing_status: PricingStatus::UnknownModel,
+            ..Default::default()
+        };
+        let out = reprice_events(&[e], false);
+        assert_eq!(out[0].pricing_status, PricingStatus::UnknownModel);
+    }
+
+    #[test]
+    fn dated_dashed_claude_ids_resolve_to_dotted_keys() {
+        assert_eq!(resolve_model_key(Some("claude-opus-4-5-20251101")).as_deref(), Some("claude-opus-4.5"));
+        assert_eq!(resolve_model_key(Some("claude-sonnet-4-5-20250929")).as_deref(), Some("claude-sonnet-4.5"));
+    }
+
+    #[test]
+    fn zero_rate_parts_sum_to_actual() {
+        let rate = ModelRate { input_per_1m: 0.0, output_per_1m: 0.0, ..Default::default() };
+        let p = price_cost_parts_with_rate(&rate, 100.0, 300.0, 0.0, 0.0, Some(0.01));
+        assert!((p.input_cost + p.output_cost + p.cache_cost - 0.01).abs() < 1e-12);
+    }
     use super::*;
 
     #[test]
     fn table_has_default_and_order() {
         assert_eq!(BUNDLED_RATES.get("default").unwrap().input_per_1m, 3.0);
         assert_eq!(BUNDLED_RATES.keys().next().unwrap(), "claude-opus-4");
-        assert_eq!(BUNDLED_RATES.len(), 126);
+        assert_eq!(BUNDLED_RATES.len(), 129);
     }
 
     #[test]
@@ -1023,5 +1220,28 @@ mod tests {
         assert_eq!(e.pricing_status, PricingStatus::UnknownModel);
         let e = apply_pricing(UsageEvent { model: Some("gpt-4o".into()), ..Default::default() });
         assert_eq!(e.pricing_status, PricingStatus::ZeroRate);
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_variants_are_estimated_not_exact() {
+        for m in ["gpt-4.1-nano", "gpt-5.5-pro", "gpt-5.4-pro"] {
+            let r = get_rate_for_model(Some(m)).rate;
+            assert_eq!(r.estimated, Some(true), "{}", m);
+        }
+        for m in ["gpt-4.1-2025-04-14", "gpt-5.4-mini-2026-03-01"] {
+            let r = get_rate_for_model(Some(m)).rate;
+            assert_ne!(r.estimated, Some(true), "{}", m);
+        }
+    }
+
+    #[test]
+    fn cache_write_defaults_to_input_rate() {
+        let p = price_tokens(Some("gpt-5.4"), 0.0, 0.0, 0.0, 1_000_000.0, "USD");
+        assert_eq!(p.estimated_cost, 2.5);
     }
 }

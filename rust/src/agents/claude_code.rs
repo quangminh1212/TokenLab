@@ -323,6 +323,7 @@ pub async fn parse_claude_code(roots: &[String]) -> anyhow::Result<Vec<UsageEven
             timestamp: candidate
                 .timestamp
                 .clone()
+                .or_else(|| crate::agents::shared::usage_fields::file_mtime_iso(&candidate.file))
                 .unwrap_or_else(|| to_iso_string(now_ms()).unwrap_or_default()).into(),
             input_tokens,
             output_tokens: b.output_tokens,

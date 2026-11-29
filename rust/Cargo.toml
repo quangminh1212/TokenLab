@@ -2,8 +2,11 @@
 name = "tokenlab"
 version = "1.0.8"
 edition = "2021"
-description = "TokenLab - local AI coding agent token usage tracker (Rust port)"
+rust-version = "1.95"
+description = "TokenLab - local AI coding agent token usage tracker"
 license = "MIT"
+repository = "https://github.com/quangminh1212/TokenLab"
+homepage = "https://github.com/quangminh1212/TokenLab"
 default-run = "tokenlab"
 
 [lib]

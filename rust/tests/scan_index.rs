@@ -93,7 +93,7 @@ async fn skip_unchanged_equals_full_parse() {
     assert_eq!(e6, full);
 
     // Version-mismatched index is ignored.
-    let text = std::fs::read_to_string(&idx).unwrap().replacen("\"parser\":1", "\"parser\":999", 1);
+    let text = std::fs::read_to_string(&idx).unwrap().replacen(&format!("\"parser\":{}", tokenlab::util::scan_index::PARSER_VERSION), "\"parser\":999", 1);
     std::fs::write(&idx, text).unwrap();
     let (e7, (reused, _, _)) = parse_with_index(&idx, &full, &rootp).await;
     assert_eq!(reused, 0);

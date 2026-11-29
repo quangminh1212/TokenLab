@@ -32,7 +32,7 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Bump when anything that makes `parse(JSON)` differ from the typed events
 /// (sanitizer rules, event schema) changes. Cheap insurance on top of the
 /// build hash, which already invalidates every snapshot on a new crate version.
-pub const PARSER_VERSION: u32 = 1;
+pub const PARSER_VERSION: u32 = 3;
 
 const MAGIC: [u8; 8] = *b"TLSNAP01";
 pub const HEADER_LEN: usize = 96;
@@ -343,6 +343,11 @@ pub fn write_body<W: Write>(w: W, events: &[UsageEvent]) -> std::io::Result<Body
         if rc.is_some() && rc_varint.is_none() {
             flags |= 1 << 22;
         }
+        let cw1h = canon(e.cache_write_1h_tokens);
+        let has_1h = cw1h != 0.0;
+        if has_1h {
+            flags |= 1 << 23;
+        }
         rec.extend_from_slice(&flags.to_le_bytes());
         rec.push(e.agent as u8);
         match &e.id {
@@ -372,6 +377,9 @@ pub fn write_body<W: Write>(w: W, events: &[UsageEvent]) -> std::io::Result<Body
                 Some(v) => put_varint(&mut rec, v),
                 None => rec.extend_from_slice(&r.to_bits().to_le_bytes()),
             }
+        }
+        if has_1h {
+            rec.extend_from_slice(&cw1h.to_bits().to_le_bytes());
         }
         for s in [&e.model, &e.workspace, &e.machine_scope].into_iter().flatten() {
             put_varint(&mut rec, tab.idx(s) as u64);
@@ -417,7 +425,7 @@ pub fn finalize_header(path: &std::path::Path, info: &BodyInfo, src: &SourceStam
     let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(&header_bytes(info, src))?;
-    f.flush()
+    f.sync_all()
 }
 
 // ---------------------------------------------------------------------------
@@ -580,6 +588,7 @@ pub fn decode(bytes: &[u8], expect: &SourceStamp) -> Result<Vec<UsageEvent>, Sna
         } else {
             None
         };
+        let cache_write_1h_tokens = if flags & (1 << 23) != 0 { r.f64()? } else { 0.0 };
         let model = if flags & (1 << 4) != 0 { Some(get(r.varint()?)?) } else { None };
         let workspace = if flags & (1 << 5) != 0 { Some(get(r.varint()?)?) } else { None };
         let machine_scope = if flags & (1 << 7) != 0 { Some(get(r.varint()?)?) } else { None };
@@ -594,6 +603,7 @@ pub fn decode(bytes: &[u8], expect: &SourceStamp) -> Result<Vec<UsageEvent>, Sna
             output_tokens: toks[1],
             cache_read_tokens: toks[2],
             cache_write_tokens: toks[3],
+            cache_write_1h_tokens,
             total_tokens: toks[4],
             estimated_cost,
             currency,

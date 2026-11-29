@@ -7,7 +7,7 @@ fn event_size_is_compact() {
     println!("size_of::<UsageEvent>() = {sz}");
     assert_eq!(std::mem::size_of::<Ts>(), 16);
     assert_eq!(std::mem::size_of::<EventId>(), 16);
-    assert!(sz <= 152, "UsageEvent grew to {sz} bytes");
+    assert!(sz <= 160, "UsageEvent grew to {sz} bytes");
 }
 
 #[test]

@@ -496,7 +496,7 @@ fn now_iso() -> String {
 }
 
 /// `requestTimestamp`. `Err(())` models the `RangeError` a bad epoch throws.
-fn request_timestamp(ts: Option<&Value>) -> Result<String, ()> {
+fn request_timestamp(ts: Option<&Value>, fallback_file: &str) -> Result<String, ()> {
     match ts {
         Some(Value::String(s)) if !js_trim(s).is_empty() => return Ok(js_trim(s).to_string()),
         Some(Value::Number(n)) => {
@@ -509,7 +509,7 @@ fn request_timestamp(ts: Option<&Value>) -> Result<String, ()> {
         }
         _ => {}
     }
-    Ok(now_iso())
+    Ok(crate::agents::shared::usage_fields::file_mtime_iso(fallback_file).unwrap_or_else(now_iso))
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +529,27 @@ fn sqlite_value(v: rusqlite::types::ValueRef<'_>) -> Value {
 }
 
 fn open_ro(db_path: &str) -> Option<rusqlite::Connection> {
-    rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+    super::shared::open_readonly(db_path).ok()
+}
+
+/// `SELECT <every column except content/body blobs> FROM requests ORDER BY rowid` for schema
+/// variants; the request/response bodies are never read by the usage parser.
+fn requests_select_without_blobs(conn: &rusqlite::Connection) -> String {
+    let cols: Vec<String> = query_rows(conn, "PRAGMA table_info(requests)")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| match r.get("name") {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .filter(|c| !matches!(c.to_lowercase().as_str(), "content" | "body" | "request_body" | "response_body" | "payload"))
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect();
+    if cols.is_empty() {
+        "SELECT * FROM requests ORDER BY rowid ASC".to_string()
+    } else {
+        format!("SELECT {} FROM requests ORDER BY rowid ASC", cols.join(", "))
+    }
 }
 
 /// Run a query returning rows as JSON-ish maps; `None` when the statement or iteration fails.
@@ -624,9 +644,9 @@ fn parse_proxy_db_sync(db_path: &str) -> Vec<UsageEvent> {
     let rows = query_rows(
         &conn,
         "SELECT id, timestamp, model, resolved_model, provider, direction, type, \
-         prompt_tokens, output_tokens, cost, content FROM requests ORDER BY timestamp ASC",
+         prompt_tokens, output_tokens, cost FROM requests ORDER BY timestamp ASC",
     )
-    .or_else(|| query_rows(&conn, "SELECT * FROM requests ORDER BY rowid ASC"));
+    .or_else(|| query_rows(&conn, &requests_select_without_blobs(&conn)));
     let rows = match rows {
         Some(r) => r,
         None => return events,
@@ -669,7 +689,8 @@ fn parse_proxy_db_sync(db_path: &str) -> Vec<UsageEvent> {
         let rowv = Value::Object(row.clone());
         let buckets: Option<TokenBuckets> = extract_token_buckets(Some(&rowv))
             .or_else(|| extract_token_buckets(row.get("usage")))
-            .or_else(|| extract_token_buckets(row.get("tokens")));
+            .or_else(|| extract_token_buckets(row.get("tokens")))
+            .map(TokenBuckets::net);
         let has_buckets = buckets.is_some();
         let mut input_tokens = match &buckets {
             Some(b) => b.input_tokens,
@@ -728,7 +749,7 @@ fn parse_proxy_db_sync(db_path: &str) -> Vec<UsageEvent> {
         }
 
         let model = pick_model(gm(row, "model"), first(&[gm(row, "resolved_model"), gm(row, "resolvedModel")]));
-        let ts = match request_timestamp(gm(row, "timestamp")) {
+        let ts = match request_timestamp(gm(row, "timestamp"), db_path) {
             Ok(t) => t,
             // `toISOString()` threw: the whole parse aborts, keeping what was collected.
             Err(()) => return events,
@@ -919,6 +940,53 @@ pub async fn load_conversation_models(ide_root: &str) -> HashMap<String, String>
 // ---------------------------------------------------------------------------
 
 const TRANSCRIPT_CONCURRENCY: usize = 4;
+/// Transcripts larger than this are skipped (logged) rather than read whole into memory.
+const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
+/// Bound on cached parsed transcripts (cleared wholesale when exceeded).
+const MAX_TRANSCRIPT_CACHE: usize = 256;
+
+type TranscriptCache = HashMap<String, (u64, u128, Vec<UsageEvent>)>;
+static TRANSCRIPT_CACHE: Lazy<parking_lot::Mutex<TranscriptCache>> =
+    Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// Size-capped, (size, mtime)-cached wrapper: an unchanged transcript is not re-read.
+fn parse_one_transcript_cached(
+    file: &str,
+    brain: &str,
+    ide_root: &str,
+    ide_data_root: &str,
+    model_by_conv: &parking_lot::Mutex<HashMap<String, String>>,
+) -> Vec<UsageEvent> {
+    let meta = std::fs::metadata(file).ok();
+    let sig = meta.as_ref().map(|m| {
+        let mt = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        (m.len(), mt)
+    });
+    if let Some((len, mt)) = sig {
+        if len > MAX_TRANSCRIPT_BYTES {
+            eprintln!("[tokenlab] antigravity: skipping {} ({} bytes > {} byte cap)", file, len, MAX_TRANSCRIPT_BYTES);
+            return Vec::new();
+        }
+        if let Some((l, m, ev)) = TRANSCRIPT_CACHE.lock().get(file) {
+            if *l == len && *m == mt {
+                return ev.clone();
+            }
+        }
+    }
+    let out = parse_one_transcript(file, brain, ide_root, ide_data_root, model_by_conv);
+    if let Some((len, mt)) = sig {
+        let mut c = TRANSCRIPT_CACHE.lock();
+        if c.len() >= MAX_TRANSCRIPT_CACHE {
+            c.clear();
+        }
+        c.insert(file.to_string(), (len, mt, out.clone()));
+    }
+    out
+}
 
 fn parse_one_transcript(
     file: &str,
@@ -1122,7 +1190,7 @@ fn parse_transcripts_sync(
                     let brain = &brain;
                     let ide_data_root = &ide_data_root;
                     let map = &model_by_conv;
-                    s.spawn(move || parse_one_transcript(file, brain, ide_root, ide_data_root, map))
+                    s.spawn(move || parse_one_transcript_cached(file, brain, ide_root, ide_data_root, map))
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
@@ -1304,7 +1372,7 @@ fn parse_explicit_usage_files_sync(roots: &[String]) -> Result<Vec<UsageEvent>, 
                     .unwrap_or(row),
                     None => row,
                 };
-                let b = match extract_token_buckets(Some(usage_src)) {
+                let b = match extract_token_buckets(Some(usage_src)).map(TokenBuckets::net) {
                     Some(b) => b,
                     None => continue,
                 };
@@ -1320,7 +1388,7 @@ fn parse_explicit_usage_files_sync(roots: &[String]) -> Result<Vec<UsageEvent>, 
                     }
                 };
                 let ts_raw = m.and_then(|m| first(&[gm(m, "timestamp"), gm(m, "created_at"), gm(m, "createdAt")]));
-                let timestamp = request_timestamp(ts_raw)?;
+                let timestamp = request_timestamp(ts_raw, &file)?;
                 let id = stable_id(&[
                     "antigravity",
                     "export",

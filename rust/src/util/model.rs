@@ -33,7 +33,7 @@ static RE_SWE_MODE_SUFFIX: Lazy<Regex> = Lazy::new(|| re(r"(?i)-(?:fast|slow)$")
 static RE_CLAUDE_DOUBLE_VER: Lazy<Regex> =
     Lazy::new(|| re(r"(?i)^(claude-(?:opus|sonnet|haiku)-[0-9]+\.[0-9]+)(?:-[0-9]+\.[0-9]+)+$"));
 static RE_CLAUDE_DASH_VER: Lazy<Regex> =
-    Lazy::new(|| re(r"(?i)^(claude-(?:opus|sonnet|haiku)-[0-9]+)-([0-9]+)$"));
+    Lazy::new(|| re(r"(?i)^(claude-(?:opus|sonnet|haiku)-[0-9]+)-([0-9]{1,2})(?:-[0-9]{8})?$"));
 static RE_GPT_CODENAME: Lazy<Regex> = Lazy::new(|| re(r"(?i)^(gpt-[0-9]+)-([0-9]+)-(luna|sol|terra)$"));
 static RE_GLM_SWE: Lazy<Regex> = Lazy::new(|| re(r"(?i)^(glm|swe)-([0-9]+)-([0-9]+)$"));
 static RE_DASH_5_2: Lazy<FRegex> = Lazy::new(|| FRegex::new(r"-5-2(?![0-9])").unwrap());
