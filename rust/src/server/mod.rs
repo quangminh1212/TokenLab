@@ -4577,7 +4577,13 @@ impl AppState {
                     true
                 }
             };
-            let _ = futures::join!(vps, ubuntu);
+            let (vps_ok, ubuntu_ok) = futures::join!(vps, ubuntu);
+            if ubuntu_mirror_due && !ubuntu_ok {
+                swarn("[tokenlab] periodic Ubuntu mirror sync failed; keeping the last mirrored snapshot");
+            }
+            if mirror_due && !vps_ok {
+                swarn("[tokenlab] periodic VPS mirror sync failed; keeping the last mirrored files");
+            }
         }
         if !periodic_on {
             return Ok(());
