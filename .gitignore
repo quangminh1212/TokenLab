@@ -111,3 +111,5 @@ imported-events.json
 *.pem
 *.key
 /tests/test_sync_ubuntu_usage.py
+__pycache__/
+*.pyc
