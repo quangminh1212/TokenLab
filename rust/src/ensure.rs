@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Port used when neither `--port` nor `TOKENLAB_PORT` is given (matches the
@@ -438,6 +438,22 @@ mod sys {
 // ---------------------------------------------------------------------------
 // spawn
 
+/// True when the private maintainer sync scripts are on disk. Public checkouts
+/// do not ship `scripts/sync-ubuntu-usage.py`, so the flag stays off there.
+fn maintainer_mirror_scripts_present(exe: &str) -> bool {
+    let name = "sync-ubuntu-usage.py";
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = Path::new(exe).parent() {
+        candidates.push(dir.join("scripts").join(name));
+        candidates.push(dir.join("../../scripts").join(name));
+        candidates.push(dir.join("../../../scripts").join(name));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scripts").join(name));
+    }
+    candidates.iter().any(|p| p.is_file())
+}
+
 /// Start `tokenlab serve --supervised` detached and hidden. Returns its pid.
 fn spawn_serve(port: u16) -> Result<u32, String> {
     let cur = crate::autostart::resolve_exe_path()?;
@@ -449,6 +465,12 @@ fn spawn_serve(port: u16) -> Result<u32, String> {
         cmd.arg("serve").arg("--supervised");
         if port != default_port() {
             cmd.arg("--port").arg(port.to_string());
+        }
+        // The public default stays off. On this machine the private Ubuntu/VPS
+        // sync scripts live next to the exe or the checkout; turn them on so a
+        // supervised restart keeps scanning those hosts.
+        if maintainer_mirror_scripts_present(&exe) {
+            cmd.env("TOKENLAB_MIRROR_SCRIPTS", "1");
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -636,6 +658,32 @@ mod tests {
 
     fn old(pid: u32) -> Option<ServeProc> {
         Some(ServeProc { pid, age_secs: Some(10_000) })
+    }
+
+    #[test]
+    fn mirror_scripts_detected_beside_exe() {
+        let root = std::env::temp_dir().join(format!("tokenlab-mirror-{}", std::process::id()));
+        let scripts = root.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("sync-ubuntu-usage.py"), b"#").unwrap();
+        let exe = root.join("tokenlab.exe");
+        assert!(maintainer_mirror_scripts_present(exe.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mirror_scripts_absent_for_a_plain_install() {
+        let root = std::env::temp_dir().join(format!("tokenlab-nomirror-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("tokenlab.exe");
+        let cwd_has_script = std::env::current_dir()
+            .ok()
+            .map(|d| d.join("scripts").join("sync-ubuntu-usage.py").is_file())
+            .unwrap_or(false);
+        if !cwd_has_script {
+            assert!(!maintainer_mirror_scripts_present(exe.to_str().unwrap()));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
